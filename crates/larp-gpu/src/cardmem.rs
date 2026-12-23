@@ -150,9 +150,15 @@ impl Figures {
     /// The free space the streamed textures' heaps are held at while the
     /// use is near the target (`crate::mips` `Store::trim`): what the
     /// textures of the next frames take with no heap made. A sixteenth of
-    /// the budget, between [`RESERVE_LEAST`] and [`RESERVE_MOST`].
+    /// the budget, between [`RESERVE_LEAST`] (or [`RESERVE_SMALL_VRAM`] on
+    /// < 5 GiB GPUs) and [`RESERVE_MOST`].
     pub(crate) fn reserve(&self) -> u64 {
-        (self.budget / 16).clamp(RESERVE_LEAST, RESERVE_MOST)
+        let least = if self.budget != 0 && self.budget < SMALL_VRAM {
+            RESERVE_SMALL_VRAM
+        } else {
+            RESERVE_LEAST
+        };
+        (self.budget / 16).clamp(least, RESERVE_MOST)
     }
 }
 
@@ -164,6 +170,7 @@ impl Figures {
 const MARGIN_LEAST: u64 = 160 << 20;
 /// The bounds of [`Figures::reserve`].
 const RESERVE_LEAST: u64 = 256 << 20;
+const RESERVE_SMALL_VRAM: u64 = 64 << 20;
 const RESERVE_MOST: u64 = 1 << 30;
 
 /// How long figures are held when no frame begins (a load).
@@ -202,8 +209,10 @@ fn refresh_look(l: &mut Look) {
     }
     // Only published slabs may be absorbed by this sample. Reservations
     // still in CreateHeap remain charged across a frame boundary.
-    l.slabs = crate::ownedslab::stats().1;
+    // On 4 GB GPUs, copy slabs live in L0 system RAM and do not consume VRAM.
     l.record(frame, fresh_figures());
+    let is_small = pressure_figures(l.figures).is_some_and(|f| f.budget < SMALL_VRAM);
+    l.slabs = if is_small { 0 } else { crate::ownedslab::stats().1 };
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
     l.placed = 0;
     l.at = Some(Instant::now());
@@ -263,8 +272,8 @@ pub fn ask_texture_drop(levels: u32) {
 }
 
 /// The most levels [`ask_texture_drop`] takes: the bands are four, and the
-/// coarsest stays.
-const MOST_TEXTURE_DROP: u32 = 2;
+/// coarsest stays (0..=3; 3 drops even the nearest band to band 0 on 4 GB cards).
+const MOST_TEXTURE_DROP: u32 = 3;
 
 /// The levels below the title's choice; read at every band the title
 /// chooses.
@@ -281,7 +290,14 @@ pub fn texture_drop() -> u32 {
 /// (LarpCity PR #5691.)
 pub fn band_drop(band: u32) -> u32 {
     BAND_CALLS.fetch_add(1, Relaxed);
-    texture_drop().max(adaptive_drop(PRESSURE_LEVEL.load(Relaxed) as u32, band))
+    let level = PRESSURE_LEVEL.load(Relaxed) as u32;
+    let mut drop = adaptive_drop(level, band);
+    // On 4 GB GPUs (< 5 GiB budget) under emergency VRAM overrun (level 4),
+    // also thin the nearest band all the way to band 0 to avoid WDDM paging stalls.
+    if level >= MOST_PRESSURE && band >= 3 && small_vram() {
+        drop = drop.max(3);
+    }
+    texture_drop().max(drop)
 }
 
 /// Bands chosen since the start, for the pressure's periodic line.
@@ -653,6 +669,8 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64, f: Figures, in
         pipelines = { let [made, loaded, ..] = crate::pipeline::host_counts(); made + loaded },
         // Logical copies overlap their physical heaps. Never add these gauges.
         copies_owned_mb = mb(crate::shadow::owned_copies()[1] + crate::shadow::uploaded_copies()[1]),
+        copies_gpu_mb = mb(crate::shadow::owned_copies()[1]),
+        copies_up_mb = mb(crate::shadow::uploaded_copies()[1]),
         copies_mapped_win_mb = mb(crate::shadow::MAPPED[0].load(Relaxed)),
         copies_slab_live_mb = mb(slab_live),
         copies_slab_kept_mb = mb(slab_kept),
@@ -703,7 +721,8 @@ pub fn texture_drop_status() -> String {
 /// Price both texture and DEFAULT copy heap growth since the DXGI sample.
 /// Published and in-flight slab capacity are counted once in reserved().
 pub(crate) fn may_grow(bytes: u64) -> bool {
-    may_grow_after(look(), crate::texheap::bytes().map(|[heaps, _]| heaps), crate::ownedslab::reserved(), bytes)
+    let slabs = if small_vram() { 0 } else { crate::ownedslab::reserved() };
+    may_grow_after(look(), crate::texheap::bytes().map(|[heaps, _]| heaps), slabs, bytes)
 }
 
 fn may_grow_after(l: Look, heaps: Option<u64>, slabs: u64, bytes: u64) -> bool {
@@ -764,22 +783,28 @@ impl Look {
         });
         let upscaler = upscaler_on() || (*RESERVE != Some(0) && crate::xefg::presents());
         let cap = copy_placement_cap(f.budget, upscaler, *RESERVE);
-        let slabs = crate::ownedslab::reserved().saturating_sub(self.slabs);
+        let slabs = if small_vram() { 0 } else { crate::ownedslab::reserved().saturating_sub(self.slabs) };
         cap.saturating_sub(f.used).saturating_sub(self.placed).saturating_sub(slabs)
     }
 }
 
 /// Keep the placement reserve separate from texture pressure and compaction.
 /// An explicit zero restores the original cap, including its RR/FG allowance.
+/// On 4 GB GPUs (< SMALL_VRAM), reserve extra VRAM for streamed textures and
+/// render targets so mirrored copies spill cleanly to system RAM.
 fn copy_placement_cap(budget: u64, upscaler: bool, reserve: Option<u64>) -> u64 {
+    let small = budget < SMALL_VRAM;
     let room = match reserve {
         Some(0) => return placement_cap(budget, upscaler),
         Some(bytes) => bytes,
         None if budget >= SHARE_UNDER => 0,
+        None if small && upscaler => 1536 << 20,
+        None if small => 1280 << 20,
         None if upscaler => 768 << 20,
         None => 512 << 20,
     };
-    (budget / 10 * 8).saturating_sub(room).max(budget / 2)
+    let floor = if small && reserve.is_none() { budget / 4 } else { budget / 2 };
+    (budget / 10 * 8).saturating_sub(room).max(floor)
 }
 
 /// Nonblocking recheck for the shadow owner. The caller owns the mode
@@ -865,6 +890,19 @@ pub(crate) fn tight_budget() -> bool {
     cached_tight_budget(&TIGHT, figures)
 }
 
+/// Whether the card's effective DXGI budget is under [`SMALL_VRAM`] (4 GB class GPUs
+/// such as GTX 1650 Super whose DXGI budget is ~3.1 GiB). Used to enable tighter
+/// heap blocks, gentler compaction slices, and more aggressive copy spill to RAM.
+/// Uses `fresh_figures()` directly (never `LOOK`) so it can never deadlock if
+/// called while `LOOK` is already held.
+pub(crate) fn small_vram() -> bool {
+    static SMALL: OnceLock<bool> = OnceLock::new();
+    match SMALL.get() {
+        Some(&small) => small,
+        None => pressure_figures(fresh_figures()).is_some_and(|f| *SMALL.get_or_init(|| f.budget < SMALL_VRAM)),
+    }
+}
+
 fn cached_tight_budget(cache: &OnceLock<bool>, sample: impl FnOnce() -> Option<Figures>) -> bool {
     match cache.get() {
         Some(&tight) => tight,
@@ -877,6 +915,8 @@ fn cached_tight_budget(cache: &OnceLock<bool>, sample: impl FnOnce() -> Option<F
 /// 9.4 to 9.7 GB on the card. (The system's budget is under the card's
 /// size: a card of 10 GB has about 9.)
 const SHARE_UNDER: u64 = 10 << 30;
+/// Budget threshold for 4 GB class GPUs (GTX 1650 Super, RX 6500 XT, etc.).
+pub(crate) const SMALL_VRAM: u64 = 5 << 30;
 
 // What was given up and what went past the target, since the last line.
 const LOOKS: usize = 0;
@@ -1137,7 +1177,7 @@ mod tests {
                 assert_eq!(f.target(), budget - budget / 32);
             }
         }
-        assert_eq!(copy_placement_cap(GIB, true, None), GIB / 2);
+        assert_eq!(copy_placement_cap(GIB, true, None), GIB / 4);
     }
 
     #[test]

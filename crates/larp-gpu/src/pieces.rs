@@ -552,6 +552,7 @@ impl State {
                 crate::host::note_buffer("streamed geometry's pieces, reserved", s.resource(), size);
                 Some(s.resource().clone())
             }
+            None if crate::cardmem::small_vram() => host.uav_buffer_l0(crate::hostmem::Pool::Geometry, size),
             None => host.uav_buffer(crate::hostmem::Pool::Geometry, size),
         };
         let Some(resource) = resource else {

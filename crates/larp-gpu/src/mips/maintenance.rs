@@ -7,6 +7,7 @@ use super::*;
 
 static LAST_REQUEST: AtomicU64 = AtomicU64::new(u64::MAX);
 static LAST_TRIM: AtomicU64 = AtomicU64::new(u64::MAX);
+static LAST_SMALL_COMPACT: AtomicU64 = AtomicU64::new(0);
 static READY: Mutex<Vec<Placement>> = Mutex::new(Vec::new());
 
 #[derive(Clone, Copy, Debug)]
@@ -131,6 +132,12 @@ fn prepare(caller: Caller) {
     if !READY.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
         return;
     }
+    let frame = crate::frame::current();
+    if crate::cardmem::small_vram()
+        && frame.saturating_sub(LAST_SMALL_COMPACT.load(Relaxed)) < COMPACT_SMALL_VRAM_COOLDOWN_FRAMES
+    {
+        return;
+    }
     let Some(sparse) = sparse_heaps() else { return };
     let Some(host) = crate::host::host() else {
         return;
@@ -176,6 +183,9 @@ fn prepare(caller: Caller) {
         );
     }
     if !placed.is_empty() {
+        if crate::cardmem::small_vram() {
+            LAST_SMALL_COMPACT.store(frame, Relaxed);
+        }
         *READY.lock().unwrap_or_else(|e| e.into_inner()) = placed;
     }
 }
@@ -350,8 +360,14 @@ impl Limits {
     }
 
     fn for_pass(caller: Caller, pressure: Pressure) -> Self {
+        Self::for_pass_with(caller, pressure, crate::cardmem::small_vram())
+    }
+
+    fn for_pass_with(caller: Caller, pressure: Pressure, small_vram: bool) -> Self {
         let under_pressure = pressure.over_target || pressure.at_budget || pressure.level > 0;
-        let (max_textures, max_bytes) = if under_pressure {
+        let (max_textures, max_bytes) = if small_vram {
+            (COMPACT_SMALL_VRAM_TEXTURES, COMPACT_SMALL_VRAM_BYTES)
+        } else if under_pressure {
             (COMPACT_MOST_TEXTURES, COMPACT_MOST_BYTES)
         } else {
             (COMPACT_CALM_TEXTURES, COMPACT_CALM_BYTES)

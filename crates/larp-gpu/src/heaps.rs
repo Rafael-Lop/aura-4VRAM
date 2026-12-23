@@ -1462,7 +1462,14 @@ pub(crate) fn tiles(device: &ID3D12Device, kind: Kind, pool: crate::hostmem::Poo
     if len == 0 || !len.is_multiple_of(STEP) || len > MOST {
         return None;
     }
-    let kind = fixed_kind(kind, pool, len);
+    let mut kind = fixed_kind(kind, pool, len);
+    // On 4 GB GPUs (< 5 GiB budget), place all streamed Geometry tiles in L0
+    // system RAM from launch: Geometry loads before textures, and ~390 MiB of
+    // vertex/index tiles in L0 runs at full speed while freeing nearly 400 MiB
+    // of GDDR6 VRAM for render targets, streamed textures, and GPU UAV buffers.
+    if kind == Kind::CardGeometryTiles && crate::cardmem::small_vram() {
+        kind = Kind::Shared;
+    }
     let (heap, number, at) = take(device, kind, len)?;
     crate::hostmem::piece(pool, kind.place(), len);
     Some(Tiles { heap, number, at, len, kind, pool })

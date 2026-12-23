@@ -219,22 +219,35 @@ fn calm_compaction_slices_and_submission_deadline_bound_work_and_allow_concurren
     assert_eq!(order.len(), 1);
     drop(reader);
 
-    let calm = Limits::for_pass(Caller::Worker, Pressure::default());
+    let calm = Limits::for_pass_with(Caller::Worker, Pressure::default(), false);
     assert_eq!(calm.max_textures, COMPACT_CALM_TEXTURES);
     assert_eq!(calm.max_bytes, COMPACT_CALM_BYTES);
     assert!(calm.deadline.is_none());
 
-    let pressure = Limits::for_pass(
+    let pressure = Limits::for_pass_with(
         Caller::Submission,
         Pressure {
             level: 1,
             over_target: false,
             at_budget: false,
         },
+        false,
     );
     assert_eq!(pressure.max_textures, COMPACT_MOST_TEXTURES);
     assert_eq!(pressure.max_bytes, COMPACT_MOST_BYTES);
     assert!(pressure.deadline.is_some());
+
+    let small_vram = Limits::for_pass_with(
+        Caller::Worker,
+        Pressure {
+            level: 4,
+            over_target: true,
+            at_budget: true,
+        },
+        true,
+    );
+    assert_eq!(small_vram.max_textures, COMPACT_SMALL_VRAM_TEXTURES);
+    assert_eq!(small_vram.max_bytes, COMPACT_SMALL_VRAM_BYTES);
 
     // An already-expired deadline stops after at most one placement so a sync
     // pass cannot stall the submission thread across dozens of relocations.

@@ -99,6 +99,7 @@ fn allocator_flags() -> u32 {
 // below 10 GiB while streaming (#871), even with ample room at startup.
 const BLOCK: u64 = 64 << 20;
 const BLOCK_COMPACT: u64 = 32 << 20;
+const BLOCK_SMALL_VRAM: u64 = 16 << 20;
 const BLOCK_STREAMING: u64 = 128 << 20;
 
 fn select_block_size(override_mb: Option<&str>, figures: Option<crate::cardmem::Figures>) -> u64 {
@@ -109,6 +110,7 @@ fn select_block_size(override_mb: Option<&str>, figures: Option<crate::cardmem::
         return mb << 20;
     }
     match crate::cardmem::pressure_figures(figures) {
+        Some(f) if f.budget < crate::cardmem::SMALL_VRAM => BLOCK_SMALL_VRAM,
         Some(f) if f.budget < 10 << 30 || f.target().saturating_sub(f.used) < 4 << 30 => {
             BLOCK_COMPACT
         }
@@ -326,10 +328,14 @@ fn compaction_wanted_with(
     over_budget: impl FnOnce() -> bool,
 ) -> bool {
     let free = heaps.saturating_sub(taken);
-    if block == 0 || free < 2 * block {
+    // With 16 MiB small-VRAM blocks across 5 pools, require at least 64 MiB of
+    // total stranded space before compacting so small per-pool slack does not
+    // cause endless `no_room` churn while still reclaiming ~140 MiB bursts.
+    let min_free = if block <= BLOCK_SMALL_VRAM { 64 << 20 } else { 2 * block };
+    if block == 0 || free < min_free {
         return false;
     }
-    if free >= block * COMPACT_SLACK_BLOCKS {
+    if free >= (block * COMPACT_SLACK_BLOCKS).max(min_free) {
         return card_over || free * 4 >= heaps;
     }
     // The caller reports crossing the target. Only query the budget in

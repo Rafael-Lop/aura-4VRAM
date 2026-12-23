@@ -317,6 +317,10 @@ fn reuse_capacity(tight: bool) -> u64 {
     if tight { 4 << 20 } else { 8 << 20 }
 }
 
+fn reuse_capacity_for(tight: bool, small_vram: bool) -> u64 {
+    if small_vram { 2 << 20 } else { reuse_capacity(tight) }
+}
+
 // Refusing a slab sends each buffer to a separate committed allocation,
 // which can cost more memory than growing even on a tight budget.
 fn growth_allowed(explicit: bool, cap: u64, may_grow: impl FnOnce(u64) -> bool) -> bool {
@@ -593,8 +597,9 @@ pub(crate) fn log_mode() {
 
 fn local_place(size: u64, kind: Kind) -> Option<(ID3D12Heap, u64, Placed)> {
     let kind = if bins_enabled() { kind } else { Kind::Legacy };
-    let gate = budget_gate_enabled();
-    place_owned(&SLABS, size, enabled(), kind, |cap| growth_allowed(gate, cap, crate::cardmem::may_grow), |cap| make(false, cap))
+    let use_l0 = kind == Kind::Uploaded && crate::cardmem::small_vram();
+    let gate = budget_gate_enabled() && !use_l0;
+    place_owned(&SLABS, size, enabled(), kind, |cap| growth_allowed(gate, cap, crate::cardmem::may_grow), |cap| make(use_l0, cap))
 }
 
 fn place_owned<H: Clone>(
@@ -614,10 +619,14 @@ fn place_owned<H: Clone>(
 fn reuse_buffer(size: u64, pool: PoolKind) -> Option<(ID3D12Resource, Placed)> {
     let host = crate::host::host()?;
     let tight = crate::cardmem::tight_budget();
+    let small_vram = crate::cardmem::small_vram();
+    // Keep GPU-written PoolKind::Owned in fast GDDR6 VRAM; place CPU-uploaded
+    // PoolKind::Uploaded slabs in L0 system RAM on 4 GB GPUs.
+    let use_l0 = small_vram && pool == PoolKind::Uploaded;
     let slot = REUSE_SLABS.allocate(
-        pool, size, reuse_capacity(tight), !matches!(ZERO_SOURCE.get(), Some(None)),
-        |cap| growth_allowed(budget_gate_enabled(), cap, crate::cardmem::may_grow),
-        |cap| make(false, cap),
+        pool, size, reuse_capacity_for(tight, small_vram), !matches!(ZERO_SOURCE.get(), Some(None)),
+        |cap| if use_l0 { true } else { growth_allowed(budget_gate_enabled(), cap, crate::cardmem::may_grow) },
+        |cap| make(use_l0, cap),
     )?;
     let needs_zero = slot.needs_zero;
     if needs_zero {

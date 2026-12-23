@@ -19964,6 +19964,55 @@ impl Host {
         }
     }
 
+    /// System-RAM (L0) heap properties for GPU-accessible buffers spilled out of
+    /// local VRAM on 4 GB GPUs (`cardmem::small_vram`). Verified on Turing/D3D12
+    /// with `ALLOW_UNORDERED_ACCESS` and enhanced barriers.
+    fn l0_heap_properties() -> D3D12_HEAP_PROPERTIES {
+        D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_CUSTOM,
+            CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+            MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+            ..Default::default()
+        }
+    }
+
+    /// A UAV buffer backed by L0 system RAM (`Pool::Copies` / overflow on 4 GB GPUs),
+    /// falling back to local VRAM [`Host::uav_buffer`] if rejected by the driver.
+    #[track_caller]
+    pub(crate) fn uav_buffer_l0(&self, pool: Pool, size: u64) -> Option<ID3D12Resource> {
+        let heap = Self::l0_heap_properties();
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: size.max(1),
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let mut buffer: Option<ID3D12Resource> = None;
+        // SAFETY: plain creation of a GPU-accessible L0 buffer.
+        let made = unsafe {
+            self.device.CreateCommittedResource(
+                &heap,
+                D3D12_HEAP_FLAG_NONE,
+                &desc,
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut buffer,
+            )
+        };
+        match made {
+            Ok(()) => buffer.inspect(|b| {
+                crate::hostmem::committed(pool, &heap, b);
+                note_buffer("unordered access (L0)", b, size);
+            }),
+            Err(_) => self.uav_buffer(pool, size),
+        }
+    }
+
     /// A device-local buffer shaders may write (unordered access) and indirect
     /// execution may read, starting in the common state, counted in `pool`
     /// (`crate::hostmem`).
@@ -20044,6 +20093,9 @@ impl Host {
                 crate::made::at("card buffer", size);
                 MADE[4].fetch_add(1, Ordering::Relaxed);
                 MADE[5].fetch_add(size, Ordering::Relaxed);
+                // Keep GPU-owned UAV buffers (`owned_copy`) in fast local GDDR6 VRAM:
+                // compute shaders like CS_Primary_GatherCopy perform heavy UAV/atomic
+                // read-modify-writes that stall >100 ms over PCIe if placed in L0.
                 let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
                 device.CreateCommittedResource3(
                     &heap,
