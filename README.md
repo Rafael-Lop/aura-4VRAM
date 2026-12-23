@@ -1,4 +1,17 @@
-# VODKA
+# AURA 4 GB VRAM Fork (`aura-4VRAM`)
+
+> **Fork of [AURA v1.1.6](https://github.com/nogueiraaaabb/aura/tree/aura-1.1.6) optimized for 4 GB VRAM GPUs** (tested on **GTX 1650 SUPER 4 GB + 16 GB DDR5**).
+>
+> - **VRAM usage (`1280×720` FSR Quality + FSR FG 2×):** `4,243 MB` → **`2,860 – 3,069 MB`** (under Windows' `3,132 MB` DXGI budget, eliminating WDDM PCIe paging).
+> - **AURA mip copies / frame:** `8.7 – 38.6 ms` → **`1.17 ms`**.
+> - **GPU frame time / FPS:** `64 – 98 ms` (`10 – 18 FPS` base) → **`40.0 ms` median** (**`23.5` median / `29.6` max base FPS → ~47 – 59 FPS with FSR FG 2×**).
+> - **Zero impact on >= 6 GB GPUs:** all memory policies are gated on DXGI budget `< 5 GiB` (`cardmem::small_vram()`).
+>
+> See **[README-4GB-VRAM.md](README-4GB-VRAM.md)** for full technical details, benchmark breakdown, recommended 4 GB `settings.ini` / `options.ini`, and build instructions.
+
+---
+
+# VODKA (Upstream Base Documentation)
 
 **[💬 Join VODKA on Fluxer](https://fluxer.gg/KWtkSeP9)** · **[☕ Support on Ko-fi](https://ko-fi.com/skuza)**
 
