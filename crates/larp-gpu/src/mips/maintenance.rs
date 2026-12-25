@@ -133,9 +133,13 @@ fn prepare(caller: Caller) {
         return;
     }
     let frame = crate::frame::current();
-    if crate::cardmem::small_vram()
-        && frame.saturating_sub(LAST_SMALL_COMPACT.load(Relaxed)) < COMPACT_SMALL_VRAM_COOLDOWN_FRAMES
-    {
+    let tier = crate::cardmem::vram_tier();
+    let cooldown = match tier {
+        crate::cardmem::VramTier::Small4Gb => COMPACT_SMALL_VRAM_COOLDOWN_FRAMES,
+        crate::cardmem::VramTier::Medium6Gb => COMPACT_MEDIUM_VRAM_COOLDOWN_FRAMES,
+        crate::cardmem::VramTier::Normal => 0,
+    };
+    if cooldown != 0 && frame.saturating_sub(LAST_SMALL_COMPACT.load(Relaxed)) < cooldown {
         return;
     }
     let Some(sparse) = sparse_heaps() else { return };
@@ -183,7 +187,7 @@ fn prepare(caller: Caller) {
         );
     }
     if !placed.is_empty() {
-        if crate::cardmem::small_vram() {
+        if tier != crate::cardmem::VramTier::Normal {
             LAST_SMALL_COMPACT.store(frame, Relaxed);
         }
         *READY.lock().unwrap_or_else(|e| e.into_inner()) = placed;
@@ -360,17 +364,16 @@ impl Limits {
     }
 
     fn for_pass(caller: Caller, pressure: Pressure) -> Self {
-        Self::for_pass_with(caller, pressure, crate::cardmem::small_vram())
+        Self::for_pass_with(caller, pressure, crate::cardmem::vram_tier())
     }
 
-    fn for_pass_with(caller: Caller, pressure: Pressure, small_vram: bool) -> Self {
+    fn for_pass_with(caller: Caller, pressure: Pressure, tier: crate::cardmem::VramTier) -> Self {
         let under_pressure = pressure.over_target || pressure.at_budget || pressure.level > 0;
-        let (max_textures, max_bytes) = if small_vram {
-            (COMPACT_SMALL_VRAM_TEXTURES, COMPACT_SMALL_VRAM_BYTES)
-        } else if under_pressure {
-            (COMPACT_MOST_TEXTURES, COMPACT_MOST_BYTES)
-        } else {
-            (COMPACT_CALM_TEXTURES, COMPACT_CALM_BYTES)
+        let (max_textures, max_bytes) = match tier {
+            crate::cardmem::VramTier::Small4Gb => (COMPACT_SMALL_VRAM_TEXTURES, COMPACT_SMALL_VRAM_BYTES),
+            crate::cardmem::VramTier::Medium6Gb => (COMPACT_MEDIUM_VRAM_TEXTURES, COMPACT_MEDIUM_VRAM_BYTES),
+            crate::cardmem::VramTier::Normal if under_pressure => (COMPACT_MOST_TEXTURES, COMPACT_MOST_BYTES),
+            crate::cardmem::VramTier::Normal => (COMPACT_CALM_TEXTURES, COMPACT_CALM_BYTES),
         };
         let deadline = matches!(caller, Caller::Submission).then(|| {
             let budget_us = if under_pressure {

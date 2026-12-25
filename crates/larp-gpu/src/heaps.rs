@@ -1463,12 +1463,23 @@ pub(crate) fn tiles(device: &ID3D12Device, kind: Kind, pool: crate::hostmem::Poo
         return None;
     }
     let mut kind = fixed_kind(kind, pool, len);
-    // On 4 GB GPUs (< 5 GiB budget), place all streamed Geometry tiles in L0
-    // system RAM from launch: Geometry loads before textures, and ~390 MiB of
-    // vertex/index tiles in L0 runs at full speed while freeing nearly 400 MiB
-    // of GDDR6 VRAM for render targets, streamed textures, and GPU UAV buffers.
-    if kind == Kind::CardGeometryTiles && crate::cardmem::small_vram() {
-        kind = Kind::Shared;
+    // Streamed Geometry L0 placement policy by VRAM tier:
+    // - 4 GB GPUs (Small4Gb): place all Geometry tiles in L0 from launch so ~650 MiB
+    //   of vertex/index tiles stay out of VRAM before textures arrive.
+    // - 6 GB GPUs (Medium6Gb, e.g. GTX 1660 6 GB): keep Geometry in fast local VRAM
+    //   while headroom exists (friendly to DDR4 systems) and spill ONLY overflow tiles
+    //   to L0 when VRAM nears target - 384 MiB so textures/render targets never page.
+    if kind == Kind::CardGeometryTiles {
+        match crate::cardmem::vram_tier() {
+            crate::cardmem::VramTier::Small4Gb => kind = Kind::Shared,
+            crate::cardmem::VramTier::Medium6Gb
+                if crate::cardmem::figures()
+                    .is_some_and(|f| f.budget != 0 && f.used > f.target().saturating_sub(384 << 20)) =>
+            {
+                kind = Kind::Shared;
+            }
+            _ => {}
+        }
     }
     let (heap, number, at) = take(device, kind, len)?;
     crate::hostmem::piece(pool, kind.place(), len);

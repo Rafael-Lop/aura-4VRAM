@@ -1,8 +1,11 @@
-# AURA 4 GB VRAM Fork (`aura-4VRAM`)
+# AURA 4 GB & 6 GB VRAM Fork (`aura-4VRAM`)
 
-A focused fork of [AURA v1.1.6](https://github.com/nogueiraaaabb/aura/tree/aura-1.1.6) adding **automatic `< 5 GiB` VRAM tiering, D3D12MA pool sizing, compaction throttling, and 3-level texture streaming drops** so 4 GB GPUs (tested on **NVIDIA GeForce GTX 1650 SUPER 4 GB + 16 GB DDR5**) stay **under Windows' DXGI VRAM budget** instead of thrashing over PCIe.
+A focused fork of [AURA v1.1.6](https://github.com/nogueiraaaabb/aura/tree/aura-1.1.6) adding **automatic 4 GB & 6 GB VRAM tiering, D3D12MA pool sizing, compaction throttling, and 3-level texture streaming drops** so 4 GB and 6 GB GPUs stay **under Windows' DXGI VRAM budget** instead of thrashing over PCIe.
 
-> **Zero impact on >= 6 GB GPUs:** every memory policy change is gated behind `cardmem::small_vram()` (effective DXGI local-memory budget `< 5 GiB`).
+> **Zero impact on >= 8 GB GPUs:** every memory policy change is gated behind `cardmem::vram_tier()`:
+> - **`Small4Gb`** (`< 4.25 GiB` DXGI budget — 4 GB GPUs like GTX 1650 / 1650 Super, RX 6500 XT)
+> - **`Medium6Gb`** (`4.25 – 6.25 GiB` DXGI budget — 6 GB GPUs like GTX 1660 / 1660 Super / 1660 Ti, RTX 2060 6 GB, RTX 3050 6 GB)
+> - **`Normal`** (`>= 6.25 GiB` DXGI budget — 8 GB+ GPUs keep 100% upstream AURA behavior)
 
 ---
 
@@ -25,28 +28,23 @@ Tested in active gameplay at **`1280×720` · FSR Quality (`848×480` internal) 
 
 ## What Changed
 
-All changes are contained in **12 files** (`+189 / -28` lines):
+All changes are cleanly tiered by `cardmem::vram_tier()` across **12 files**:
 
-1. **Explicit L1 GDDR6 vs. L0 System-RAM Tiering (`heaps.rs`, `pieces.rs`, `ownedslab.rs`, `shadow.rs`, `host.rs`, `cardmem.rs`):**
-   - **Moved to L0 (`D3D12_HEAP_TYPE_CUSTOM` + `WRITE_BACK` + `MEMORY_POOL_L0`) on `< 5 GiB` GPUs:**
-     - Streamed geometry tiles (`Kind::CardGeometryTiles` → `Kind::Shared` via `UpdateTileMappings`, plus non-sparse `pieces.rs` fallback).
-     - CPU-uploaded copy buffers (`ownedslab` `PoolKind::Uploaded` and `shadow.rs` `uploaded_copy` > 1 MiB via `Host::uav_buffer_l0`).
-   - **Kept in fast GDDR6 VRAM (L1):**
-     - Render targets, depth buffers, `AliasPool`, `FedHeap`, `Streamed` textures, and GPU-written UAV buffers (`owned_copy` / `PoolKind::Owned` — keeping these in VRAM avoids >100 ms PCIe stalls in `CS_Primary_GatherCopy`).
-   - **Lowered copy admission & mirror caps** (`CARD_MOST` & `WINDOW_MAPPED_MOST` capped at `256 MiB` on `< 5 GiB` GPUs; reserve floor lowered from `256 MiB` → `64 MiB`).
-2. **Smaller Texture & Copy Heap Granularity (`texheap.rs`, `ownedslab.rs`):**
-   - D3D12MA streamed texture pool block size reduced from `32 MiB` → **`16 MiB`** across the 5 size-segregated pools on `< 5 GiB` GPUs.
-   - Reuse copy slab capacity reduced from `4 MiB` → **`2 MiB`** for faster slab reclamation.
-3. **Compaction Throttling (`mips.rs`, `mips/maintenance.rs`, `texheap.rs`):**
-   - Replaced aggressive `48 textures / 32 MiB` per-frame compaction under pressure with **`8 textures / 6 MiB`**, an **8-frame cooldown**, and a **`64 MiB` minimum stranded-space gate** on `< 5 GiB` GPUs, eliminating `layer: mip handles' copies` stalls.
-4. **3-Level Streamed Texture Detail (`cardmem.rs`, `larp-game/src/settings.rs`, `larp-hle/src/settings.rs`):**
-   - Raised `MOST_TEXTURE_DROP` from `2` → `3`, exposed **`3 levels down`** in `settings.ini` and the live **F10 → Picture → Texture detail** menu, and enabled automatic band-0 fallback on `< 5 GiB` GPUs under emergency level-4 VRAM pressure.
+| Policy | `Small4Gb` (`< 4.25 GiB` DXGI) | `Medium6Gb` (`4.25 – 6.25 GiB` DXGI) | `Normal` (`>= 6.25 GiB`) |
+| --- | --- | --- | --- |
+| **Streamed `Geometry` tiles** (`heaps.rs`, `pieces.rs`) | Always L0 (`Kind::Shared`) | Local VRAM first; spill overflow to L0 only above `target - 384 MiB` (DDR4-friendly) | Local VRAM |
+| **CPU-uploaded `Copies`** (`ownedslab.rs`, `shadow.rs`) | L0 (`PoolKind::Uploaded` + `uav_buffer_l0`) | L0 (~210 MB freed, read-only) | Local VRAM |
+| **GPU-written `owned_copy` UAVs** (`host.rs`, `ownedslab.rs`) | Local VRAM (avoids >100 ms PCIe stalls in `CS_Primary_GatherCopy`) | Local VRAM | Local VRAM |
+| **D3D12MA texture blocks** (`texheap.rs`) | `16 MiB` (`64 MiB` min free) | `16 MiB` (`64 MiB` min free) | `32 / 64 / 128 MiB` |
+| **Compaction slice & cooldown** (`mips.rs`, `maintenance.rs`) | `8 tex / 6 MiB`, 8-frame cooldown | `12 tex / 8 MiB`, 6-frame cooldown | Stock (`48 tex / 32 MiB`) |
+| **Reserve floor / Copy slab** (`cardmem.rs`, `ownedslab.rs`) | `64 MiB` / `2 MiB` | `128 MiB` / `4 MiB` | `256 MiB` / `4–8 MiB` |
+| **`3 levels down` textures** (`settings.rs`, `cardmem.rs`) | Available + auto band-0 at level 4 | Available in F10 / `settings.ini` (optional) | Available in F10 / `settings.ini` |
 
 ---
 
-## Recommended 4 GB GPU Settings
+## Recommended Settings
 
-### `settings.ini` (inside `data/<title_id>/settings.ini`)
+### 4 GB GPUs (GTX 1650 / 1650 SUPER) — `settings.ini`
 ```ini
 resolution = 1280x720
 upscaler = fsr
@@ -61,12 +59,29 @@ traffic_density = 25%
 grass_lod = 0.25
 ```
 
-### `options.ini`
+### 6 GB GPUs (GTX 1660 / 1660 Super / 1660 Ti / RTX 2060 6 GB) — `settings.ini`
+```ini
+resolution = 1920x1080
+upscaler = fsr                 # or "dlss" on RTX 2060/3050 6 GB
+upscaler_mode = balanced       # or "quality"
+frame_generation = 2x
+frame_generator = fsr
+reflex = on
+texture_detail = 1 level down  # or "2 levels down" if VRAM nears budget
+draw_scale = 50%
+crowd_density = 40%
+traffic_density = 40%
+grass_lod = 0.4
+```
+
+### `options.ini` (4 GB & 6 GB)
 ```ini
 dyn_lod = 18,24,0.4,0.6
-stream_budget = 700
+stream_budget = 700            # 4 GB: 700 | 6 GB: 1000
 unmap_evict = on
 ```
+
+> **APU / Ryzen G-series note (e.g. Ryzen 5 5600G + GTX 1660):** Make sure your display cable is plugged into the discrete GPU and set BIOS **UMA Frame Buffer Size** to the minimum (e.g. 64–512 MB) so the unused integrated Vega GPU does not reserve 2 GB of your 16 GB DDR4 RAM.
 
 > **NVIDIA note:** Make sure the NVIDIA driver shader heap fix (`0x001abc0f = 0x40000000`) is applied (handled automatically by AURA's `nvprofile` or NVIDIA Profile Inspector), and keep at least **16 GB system RAM** so L0 geometry/upload buffers have comfortable headroom.
 

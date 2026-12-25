@@ -150,13 +150,13 @@ impl Figures {
     /// The free space the streamed textures' heaps are held at while the
     /// use is near the target (`crate::mips` `Store::trim`): what the
     /// textures of the next frames take with no heap made. A sixteenth of
-    /// the budget, between [`RESERVE_LEAST`] (or [`RESERVE_SMALL_VRAM`] on
-    /// < 5 GiB GPUs) and [`RESERVE_MOST`].
+    /// the budget, clamped to a tier-appropriate floor (64 MiB on 4 GB GPUs,
+    /// 128 MiB on 6 GB GPUs, 256 MiB on 8 GB+ GPUs) up to [`RESERVE_MOST`].
     pub(crate) fn reserve(&self) -> u64 {
-        let least = if self.budget != 0 && self.budget < SMALL_VRAM {
-            RESERVE_SMALL_VRAM
-        } else {
-            RESERVE_LEAST
+        let least = match vram_tier_for(self.budget) {
+            VramTier::Small4Gb => RESERVE_SMALL_VRAM,
+            VramTier::Medium6Gb => RESERVE_MEDIUM_VRAM,
+            VramTier::Normal => RESERVE_LEAST,
         };
         (self.budget / 16).clamp(least, RESERVE_MOST)
     }
@@ -170,6 +170,7 @@ impl Figures {
 const MARGIN_LEAST: u64 = 160 << 20;
 /// The bounds of [`Figures::reserve`].
 const RESERVE_LEAST: u64 = 256 << 20;
+const RESERVE_MEDIUM_VRAM: u64 = 128 << 20;
 const RESERVE_SMALL_VRAM: u64 = 64 << 20;
 const RESERVE_MOST: u64 = 1 << 30;
 
@@ -209,10 +210,10 @@ fn refresh_look(l: &mut Look) {
     }
     // Only published slabs may be absorbed by this sample. Reservations
     // still in CreateHeap remain charged across a frame boundary.
-    // On 4 GB GPUs, copy slabs live in L0 system RAM and do not consume VRAM.
+    // On 4 GB / 6 GB GPUs, uploaded copy slabs live in L0 system RAM and do not consume VRAM.
     l.record(frame, fresh_figures());
-    let is_small = pressure_figures(l.figures).is_some_and(|f| f.budget < SMALL_VRAM);
-    l.slabs = if is_small { 0 } else { crate::ownedslab::stats().1 };
+    let l0_uploaded = pressure_figures(l.figures).is_some_and(|f| vram_tier_for(f.budget) != VramTier::Normal);
+    l.slabs = if l0_uploaded { 0 } else { crate::ownedslab::stats().1 };
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
     l.placed = 0;
     l.at = Some(Instant::now());
@@ -721,7 +722,7 @@ pub fn texture_drop_status() -> String {
 /// Price both texture and DEFAULT copy heap growth since the DXGI sample.
 /// Published and in-flight slab capacity are counted once in reserved().
 pub(crate) fn may_grow(bytes: u64) -> bool {
-    let slabs = if small_vram() { 0 } else { crate::ownedslab::reserved() };
+    let slabs = if vram_tier() != VramTier::Normal { 0 } else { crate::ownedslab::reserved() };
     may_grow_after(look(), crate::texheap::bytes().map(|[heaps, _]| heaps), slabs, bytes)
 }
 
@@ -783,7 +784,7 @@ impl Look {
         });
         let upscaler = upscaler_on() || (*RESERVE != Some(0) && crate::xefg::presents());
         let cap = copy_placement_cap(f.budget, upscaler, *RESERVE);
-        let slabs = if small_vram() { 0 } else { crate::ownedslab::reserved().saturating_sub(self.slabs) };
+        let slabs = if vram_tier() != VramTier::Normal { 0 } else { crate::ownedslab::reserved().saturating_sub(self.slabs) };
         cap.saturating_sub(f.used).saturating_sub(self.placed).saturating_sub(slabs)
     }
 }
@@ -890,17 +891,48 @@ pub(crate) fn tight_budget() -> bool {
     cached_tight_budget(&TIGHT, figures)
 }
 
-/// Whether the card's effective DXGI budget is under [`SMALL_VRAM`] (4 GB class GPUs
-/// such as GTX 1650 Super whose DXGI budget is ~3.1 GiB). Used to enable tighter
-/// heap blocks, gentler compaction slices, and more aggressive copy spill to RAM.
-/// Uses `fresh_figures()` directly (never `LOOK`) so it can never deadlock if
-/// called while `LOOK` is already held.
-pub(crate) fn small_vram() -> bool {
-    static SMALL: OnceLock<bool> = OnceLock::new();
-    match SMALL.get() {
-        Some(&small) => small,
-        None => pressure_figures(fresh_figures()).is_some_and(|f| *SMALL.get_or_init(|| f.budget < SMALL_VRAM)),
+/// Hardware VRAM tier latched once from the effective DXGI local-memory budget:
+/// - `Small4Gb`: `< 4.25 GiB` DXGI budget (4 GB GPUs like GTX 1650 / 1650 Super, ~3.1 GiB DXGI)
+/// - `Medium6Gb`: `4.25 GiB..6.25 GiB` DXGI budget (6 GB GPUs like GTX 1660 / RTX 2060 6 GB, ~5.1 GiB DXGI)
+/// - `Normal`: `>= 6.25 GiB` DXGI budget (8 GB+ GPUs — unchanged upstream policy)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum VramTier {
+    Small4Gb,
+    Medium6Gb,
+    Normal,
+}
+
+pub(crate) fn vram_tier_for(budget: u64) -> VramTier {
+    if budget == 0 {
+        VramTier::Normal
+    } else if budget < SMALL_VRAM {
+        VramTier::Small4Gb
+    } else if budget < MEDIUM_VRAM {
+        VramTier::Medium6Gb
+    } else {
+        VramTier::Normal
     }
+}
+
+/// Latched VRAM tier for the current GPU. Uses `fresh_figures()` directly
+/// (never `LOOK`) so it can never deadlock if called while `LOOK` is held.
+pub(crate) fn vram_tier() -> VramTier {
+    static TIER: OnceLock<VramTier> = OnceLock::new();
+    match TIER.get() {
+        Some(&tier) => tier,
+        None => pressure_figures(fresh_figures())
+            .map_or(VramTier::Normal, |f| *TIER.get_or_init(|| vram_tier_for(f.budget))),
+    }
+}
+
+/// Whether the card is a 4 GB class GPU (`VramTier::Small4Gb`, `< 4.25 GiB` DXGI budget).
+pub(crate) fn small_vram() -> bool {
+    vram_tier() == VramTier::Small4Gb
+}
+
+/// Whether the card is a 4 GB or 6 GB class GPU (`< 6.25 GiB` DXGI budget).
+pub(crate) fn low_vram() -> bool {
+    vram_tier() != VramTier::Normal
 }
 
 fn cached_tight_budget(cache: &OnceLock<bool>, sample: impl FnOnce() -> Option<Figures>) -> bool {
@@ -915,8 +947,10 @@ fn cached_tight_budget(cache: &OnceLock<bool>, sample: impl FnOnce() -> Option<F
 /// 9.4 to 9.7 GB on the card. (The system's budget is under the card's
 /// size: a card of 10 GB has about 9.)
 const SHARE_UNDER: u64 = 10 << 30;
-/// Budget threshold for 4 GB class GPUs (GTX 1650 Super, RX 6500 XT, etc.).
-pub(crate) const SMALL_VRAM: u64 = 5 << 30;
+/// Budget threshold for 4 GB class GPUs (GTX 1650 Super ~3.1 GiB DXGI budget).
+pub(crate) const SMALL_VRAM: u64 = 4352 << 20;
+/// Budget threshold for 6 GB class GPUs (GTX 1660 / RTX 2060 6 GB ~5.1 GiB DXGI budget).
+pub(crate) const MEDIUM_VRAM: u64 = 6400 << 20;
 
 // What was given up and what went past the target, since the last line.
 const LOOKS: usize = 0;

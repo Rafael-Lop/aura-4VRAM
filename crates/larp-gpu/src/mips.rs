@@ -2968,11 +2968,14 @@ const COMPACT_MOST_TEXTURES: usize = 48;
 /// keeping per-frame copy & descriptor-remake bursts off the frame-time tail.
 const COMPACT_CALM_BYTES: u64 = 8 << 20;
 const COMPACT_CALM_TEXTURES: usize = 12;
-/// Gentle compaction slice and frame cooldown for 4 GB GPUs (< 5 GiB budget)
-/// so WDDM-paged texture relocations never stall `layer: mip handles' copies`.
+/// Gentle compaction slices and frame cooldowns for 4 GB and 6 GB GPUs so
+/// texture relocations never cause multi-millisecond `layer: mip handles' copies` hitches.
 const COMPACT_SMALL_VRAM_BYTES: u64 = 6 << 20;
 const COMPACT_SMALL_VRAM_TEXTURES: usize = 8;
 const COMPACT_SMALL_VRAM_COOLDOWN_FRAMES: u64 = 8;
+const COMPACT_MEDIUM_VRAM_BYTES: u64 = 8 << 20;
+const COMPACT_MEDIUM_VRAM_TEXTURES: usize = 12;
+const COMPACT_MEDIUM_VRAM_COOLDOWN_FRAMES: u64 = 6;
 /// Sparse heaps per allocator page, and what a heap holds at most to be one
 /// (thousandths of its size).
 const COMPACT_HEAPS: usize = 64;

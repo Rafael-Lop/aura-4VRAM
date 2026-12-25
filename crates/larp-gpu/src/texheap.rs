@@ -110,7 +110,7 @@ fn select_block_size(override_mb: Option<&str>, figures: Option<crate::cardmem::
         return mb << 20;
     }
     match crate::cardmem::pressure_figures(figures) {
-        Some(f) if f.budget < crate::cardmem::SMALL_VRAM => BLOCK_SMALL_VRAM,
+        Some(f) if f.budget < crate::cardmem::MEDIUM_VRAM => BLOCK_SMALL_VRAM,
         Some(f) if f.budget < 10 << 30 || f.target().saturating_sub(f.used) < 4 << 30 => {
             BLOCK_COMPACT
         }
@@ -589,12 +589,14 @@ mod tests {
     #[test]
     fn explicit_block_size_takes_precedence_over_budget() {
         let small = Some(crate::cardmem::Figures { budget: 5 << 30, used: 0, system: 16 << 30 });
+        let eight_gb = Some(crate::cardmem::Figures { budget: 7 << 30, used: 0, system: 16 << 30 });
         let roomy = Some(crate::cardmem::Figures { budget: 16 << 30, used: 0, system: 16 << 30 });
         assert_eq!(select_block_size(Some(" 8 "), roomy), 8 << 20);
         assert_eq!(select_block_size(Some("256"), small), 256 << 20);
         assert_eq!(select_block_size(Some("128"), None), BLOCK_STREAMING);
         assert_eq!(select_block_size(Some("auto"), None), BLOCK);
-        assert_eq!(select_block_size(Some("7"), small), BLOCK_COMPACT);
+        assert_eq!(select_block_size(Some("7"), small), BLOCK_SMALL_VRAM);
+        assert_eq!(select_block_size(Some("7"), eight_gb), BLOCK_COMPACT);
         assert_eq!(select_block_size(Some("257"), roomy), BLOCK_STREAMING);
     }
 }

@@ -219,7 +219,7 @@ fn calm_compaction_slices_and_submission_deadline_bound_work_and_allow_concurren
     assert_eq!(order.len(), 1);
     drop(reader);
 
-    let calm = Limits::for_pass_with(Caller::Worker, Pressure::default(), false);
+    let calm = Limits::for_pass_with(Caller::Worker, Pressure::default(), crate::cardmem::VramTier::Normal);
     assert_eq!(calm.max_textures, COMPACT_CALM_TEXTURES);
     assert_eq!(calm.max_bytes, COMPACT_CALM_BYTES);
     assert!(calm.deadline.is_none());
@@ -231,11 +231,23 @@ fn calm_compaction_slices_and_submission_deadline_bound_work_and_allow_concurren
             over_target: false,
             at_budget: false,
         },
-        false,
+        crate::cardmem::VramTier::Normal,
     );
     assert_eq!(pressure.max_textures, COMPACT_MOST_TEXTURES);
     assert_eq!(pressure.max_bytes, COMPACT_MOST_BYTES);
     assert!(pressure.deadline.is_some());
+
+    let medium_vram = Limits::for_pass_with(
+        Caller::Worker,
+        Pressure {
+            level: 3,
+            over_target: true,
+            at_budget: false,
+        },
+        crate::cardmem::VramTier::Medium6Gb,
+    );
+    assert_eq!(medium_vram.max_textures, COMPACT_MEDIUM_VRAM_TEXTURES);
+    assert_eq!(medium_vram.max_bytes, COMPACT_MEDIUM_VRAM_BYTES);
 
     let small_vram = Limits::for_pass_with(
         Caller::Worker,
@@ -244,7 +256,7 @@ fn calm_compaction_slices_and_submission_deadline_bound_work_and_allow_concurren
             over_target: true,
             at_budget: true,
         },
-        true,
+        crate::cardmem::VramTier::Small4Gb,
     );
     assert_eq!(small_vram.max_textures, COMPACT_SMALL_VRAM_TEXTURES);
     assert_eq!(small_vram.max_bytes, COMPACT_SMALL_VRAM_BYTES);

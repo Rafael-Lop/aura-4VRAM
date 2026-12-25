@@ -1,13 +1,16 @@
-# AURA 4 GB VRAM Fork (`aura-4VRAM`)
+# AURA 4 GB & 6 GB VRAM Fork (`aura-4VRAM`)
 
-> **Fork of [AURA v1.1.6](https://github.com/nogueiraaaabb/aura/tree/aura-1.1.6) optimized for 4 GB VRAM GPUs** (tested on **GTX 1650 SUPER 4 GB + 16 GB DDR5**).
+> **Fork of [AURA v1.1.6](https://github.com/nogueiraaaabb/aura/tree/aura-1.1.6) optimized for 4 GB and 6 GB VRAM GPUs** (automatic DXGI tiering for cards like **GTX 1650 SUPER 4 GB** and **GTX 1660 / RTX 2060 6 GB**).
 >
-> - **VRAM usage (`1280×720` FSR Quality + FSR FG 2×):** `4,243 MB` → **`2,860 – 3,069 MB`** (under Windows' `3,132 MB` DXGI budget, eliminating WDDM PCIe paging).
-> - **AURA mip copies / frame:** `8.7 – 38.6 ms` → **`1.17 ms`**.
-> - **GPU frame time / FPS:** `64 – 98 ms` (`10 – 18 FPS` base) → **`40.0 ms` median** (**`23.5` median / `29.6` max base FPS → ~47 – 59 FPS with FSR FG 2×**).
-> - **Zero impact on >= 6 GB GPUs:** all memory policies are gated on DXGI budget `< 5 GiB` (`cardmem::small_vram()`).
+> - **4 GB Tier (`< 4.25 GiB` DXGI, tested on GTX 1650 SUPER 4 GB at `1280×720` FSR Quality + FSR FG 2×):**
+>   - VRAM: `4,243 MB` → **`2,860 – 3,069 MB`** (under Windows' `3,132 MB` DXGI budget, eliminating WDDM PCIe paging).
+>   - AURA mip copies / frame: `8.7 – 38.6 ms` → **`1.17 ms`**.
+>   - GPU frame time / FPS: `64 – 98 ms` (`10 – 18 FPS` base) → **`40.0 ms` median** (**`23.5` median / `29.6` max base FPS → ~47 – 59 FPS with FSR FG 2×**).
+> - **6 GB Tier (`4.25 – 6.25 GiB` DXGI, e.g. GTX 1660 / 1660 Super / 1660 Ti / RTX 2060 6 GB):**
+>   - Keeps streamed Geometry in fast local VRAM while headroom exists (DDR4-friendly) and spills only overflow near target; moves read-only CPU-uploaded `Copies` (~210 MB) to L0; uses `16 MiB` D3D12MA texture blocks and gentle compaction (`12 tex / 8 MiB`, 6-frame cooldown).
+> - **Zero impact on >= 8 GB GPUs:** all memory policies are gated on DXGI budget `< 6.25 GiB` (`cardmem::vram_tier()`).
 >
-> See **[README-4GB-VRAM.md](README-4GB-VRAM.md)** for full technical details, benchmark breakdown, recommended 4 GB `settings.ini` / `options.ini`, and build instructions.
+> See **[README-4GB-VRAM.md](README-4GB-VRAM.md)** for full technical details, benchmark breakdown, recommended 4 GB & 6 GB settings, and build instructions.
 
 ---
 
