@@ -20,7 +20,7 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use crate::barriers::{ACCESS_SHADER_RESOURCE, LAYOUT_UNORDERED_ACCESS};
 use crate::host::HostList;
 
-const GROUP_DIM: u32 = 8;
+const GROUP_DIM: u32 = 16;
 /// Views in our heap, as a ring: a pass writes two, which last until its list has run.
 const VIEWS: u32 = 64;
 const FIRST: [u32; 6] = [0; 6];
@@ -41,31 +41,64 @@ RWTexture2D<float4> dst : register(u0);
 cbuffer P : register(b0) { uint width; uint height; float most; uint pad; };
 #define RS "RootConstants(num32BitConstants=4, b0), DescriptorTable(SRV(t0), UAV(u0))"
 static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
+// 16x16 threadgroup + 1-pixel halo (18x18), padded stride 19 to avoid shared-memory bank conflicts.
+// Cuts global Texture2D.Load() traffic by ~7.1x (9 loads/pixel -> 1.26 loads/pixel) with bit-identical output.
+groupshared float s_luma[18][19];
 // AURA: told by its bits (the compiler may take `isnan` for false), and held to what half floats
 // hold: one such pixel stays in FSR's history and spreads.
 float3 sound(float3 c) { return any((asuint(c) & 0x7f800000u) == 0x7f800000u) ? 0.0 : clamp(c, 0.0, 65504.0); }
-float bright(int2 q) {
-    float3 c = src.Load(int3(clamp(q, int2(0, 0), int2(width, height) - 1), 0)).rgb;
+float bright(int2 q, int2 maxp) {
+    float3 c = src.Load(int3(clamp(q, int2(0, 0), maxp), 0)).rgb;
     return dot(sound(c), LUMA);
 }
 [RootSignature(RS)]
-[numthreads(8, 8, 1)]
-void main(uint3 id : SV_DispatchThreadID) {
-    if (id.x >= width || id.y >= height) return;
+[numthreads(16, 16, 1)]
+void main(uint3 id : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
+    int2 maxp = int2(width, height) - 1;
     int2 p = int2(id.xy);
-    float4 c = src.Load(int3(p, 0));
+    // Load each thread's own pixel once (reused for both output and shared neighborhood).
+    float4 c = src.Load(int3(min(p, maxp), 0));
     float3 rgb = sound(c.rgb);
-    float around = 0.0;
-    float darkest = 1e30;
-    [unroll] for (int y = -1; y <= 1; y++) {
-        [unroll] for (int x = -1; x <= 1; x++) {
-            if (x == 0 && y == 0) continue;
-            float b = bright(p + int2(x, y));
-            around = max(around, b);
-            darkest = min(darkest, b);
-        }
-    }
     float own = dot(rgb, LUMA);
+    uint sx = gtid.x + 1;
+    uint sy = gtid.y + 1;
+    s_luma[sy][sx] = own;
+
+    // 68 threads load the 1-pixel halo around the 16x16 tile (18 top + 18 bottom + 16 left + 16 right).
+    uint flat = gtid.y * 16 + gtid.x;
+    if (flat < 68) {
+        int2 base = int2(gid.xy) * 16 - 1;
+        uint lx, ly;
+        if (flat < 18) {
+            lx = flat;
+            ly = 0;
+        } else if (flat < 36) {
+            lx = flat - 18;
+            ly = 17;
+        } else if (flat < 52) {
+            lx = 0;
+            ly = flat - 35;
+        } else {
+            lx = 17;
+            ly = flat - 51;
+        }
+        s_luma[ly][lx] = bright(base + int2(lx, ly), maxp);
+    }
+
+    GroupMemoryBarrierWithGroupSync();
+    if (id.x >= width || id.y >= height) return;
+
+    float n0 = s_luma[sy - 1][sx - 1];
+    float n1 = s_luma[sy - 1][sx    ];
+    float n2 = s_luma[sy - 1][sx + 1];
+    float n3 = s_luma[sy    ][sx - 1];
+    float n4 = s_luma[sy    ][sx + 1];
+    float n5 = s_luma[sy + 1][sx - 1];
+    float n6 = s_luma[sy + 1][sx    ];
+    float n7 = s_luma[sy + 1][sx + 1];
+    float around  = max(max(max(n0, n1), max(n2, n3)), max(max(n4, n5), max(n6, n7)));
+    float darkest = min(min(min(n0, n1), min(n2, n3)), min(min(n4, n5), min(n6, n7)));
+
     float cap = max(around * most, 1e-5);
     if (own > cap) rgb *= cap / own;
     // And a lone dark one, the dots of a black outline: at least half its darkest neighbour. A
