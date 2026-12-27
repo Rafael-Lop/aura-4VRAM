@@ -80,7 +80,17 @@ impl<T> ScratchPool<T> {
 
 static SCRATCH: Mutex<ScratchPool<ID3D12Resource>> = Mutex::new(ScratchPool::new());
 
-fn arena_limit_for(tight: bool, figures: Option<(crate::cardmem::Figures, u64)>) -> usize {
+fn arena_limit_for_tier(
+    tier: crate::cardmem::VramTier,
+    tight: bool,
+    figures: Option<(crate::cardmem::Figures, u64)>,
+) -> usize {
+    if tier == crate::cardmem::VramTier::Small4Gb {
+        return match figures {
+            Some((f, _)) if f.over_budget() || (f.budget != 0 && f.used > f.target()) => 0,
+            _ => 1,
+        };
+    }
     match figures {
         Some((f, _)) if f.over_budget() => 1,
         Some((f, _)) if f.budget != 0 && f.used > f.target() => {
@@ -97,10 +107,16 @@ fn arena_limit_for(tight: bool, figures: Option<(crate::cardmem::Figures, u64)>)
     }
 }
 
+#[cfg(test)]
+fn arena_limit_for(tight: bool, figures: Option<(crate::cardmem::Figures, u64)>) -> usize {
+    arena_limit_for_tier(crate::cardmem::VramTier::Normal, tight, figures)
+}
+
 fn current_arena_limit() -> usize {
+    let tier = crate::cardmem::vram_tier();
     let tight = crate::cardmem::tight_budget();
     let figures = crate::cardmem::figures().map(|f| (f, crate::cardmem::compaction_threshold(f)));
-    arena_limit_for(tight, figures)
+    arena_limit_for_tier(tier, tight, figures)
 }
 
 fn output_buffer(
@@ -123,6 +139,9 @@ fn output_buffer_in<T: Clone>(
     limit: usize,
     make: impl FnOnce(u64) -> Option<T>,
 ) -> Option<(T, u64, Arc<Scratch<T>>)> {
+    if limit == 0 {
+        return None;
+    }
     let len = bytes.checked_next_multiple_of(512)?;
     if len == 0 || len > SCRATCH_BYTES {
         return None;
@@ -202,7 +221,7 @@ pub(crate) fn trim_idle() {
     let figures = crate::cardmem::figures();
     let over_budget = figures.is_some_and(|f| f.over_budget());
     let limit = current_arena_limit();
-    let keep = if over_budget { 0 } else { 1 };
+    let keep = if over_budget || limit == 0 { 0 } else { 1 };
     let dropped = trim_idle_in(&SCRATCH, crate::host::now_ms(), limit, keep, SCRATCH_IDLE_MS);
     drop(dropped);
 }
@@ -840,6 +859,12 @@ mod tests {
         assert_eq!(arena_limit_for(true, Some((Figures { used: f.target() + 1, ..f }, threshold))), 1);
         assert_eq!(arena_limit_for(false, Some((Figures { used: f.target() + 1, ..f }, threshold))), 2);
         assert_eq!(arena_limit_for(false, Some((Figures { used: f.budget + 1, ..f }, threshold))), 1);
+
+        let small = Figures { budget: 3160 << 20, system: 3160 << 20, used: 2400 << 20 };
+        let small_th = crate::cardmem::compaction_threshold_for(small, true);
+        assert_eq!(arena_limit_for_tier(crate::cardmem::VramTier::Small4Gb, true, Some((small, small_th))), 1);
+        assert_eq!(arena_limit_for_tier(crate::cardmem::VramTier::Small4Gb, true, Some((Figures { used: small.target() + 1, ..small }, small_th))), 0);
+        assert_eq!(arena_limit_for_tier(crate::cardmem::VramTier::Small4Gb, true, Some((Figures { used: small.budget + 1, ..small }, small_th))), 0);
 
         let pool = Mutex::new(ScratchPool::new());
         let a = output_buffer_in(&pool, SCRATCH_BYTES, 1, 3, Some).unwrap();

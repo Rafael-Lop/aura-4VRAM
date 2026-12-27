@@ -143,6 +143,9 @@ fn prepare(caller: Caller) {
         return;
     }
     let Some(sparse) = sparse_heaps() else { return };
+    if tier == crate::cardmem::VramTier::Small4Gb && sparse.pressure.at_budget {
+        return;
+    }
     let Some(host) = crate::host::host() else {
         return;
     };

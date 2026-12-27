@@ -328,14 +328,24 @@ fn compaction_wanted_with(
     over_budget: impl FnOnce() -> bool,
 ) -> bool {
     let free = heaps.saturating_sub(taken);
-    // With 16 MiB small-VRAM blocks across 5 pools, require at least 64 MiB of
-    // total stranded space before compacting so small per-pool slack does not
-    // cause endless `no_room` churn while still reclaiming ~140 MiB bursts.
-    let min_free = if block <= BLOCK_SMALL_VRAM { 64 << 20 } else { 2 * block };
-    if block == 0 || free < min_free {
+    if block == 0 {
         return false;
     }
-    if free >= (block * COMPACT_SLACK_BLOCKS).max(min_free) {
+    // On 4 GB GPUs (16 MiB blocks across 5 pools), normal multi-pool slack is
+    // 70-150 MiB. Compacting against normal slack or while WDDM is already
+    // paging over budget pulls evicted heaps across PCIe and causes 15-55 ms
+    // `layer: mip handles' copies` stalls without shrinking `heaps_mb`.
+    if block <= BLOCK_SMALL_VRAM {
+        const SMALL_MIN_FREE: u64 = 160 << 20;
+        if free < SMALL_MIN_FREE || free * 4 < heaps {
+            return false;
+        }
+        return !over_budget();
+    }
+    if free < 2 * block {
+        return false;
+    }
+    if free >= block * COMPACT_SLACK_BLOCKS {
         return card_over || free * 4 >= heaps;
     }
     // The caller reports crossing the target. Only query the budget in
@@ -464,6 +474,17 @@ mod tests {
         assert!(wanted(3 * B, false));
         assert!(!compaction_wanted_with(8 * B, 6 * B, B, false, || unreachable!()));
         assert!(compaction_wanted_with(12 * B, 9 * B, B, false, || unreachable!()));
+    }
+
+    #[test]
+    fn small_vram_compaction_skips_normal_slack_and_over_budget() {
+        const B: u64 = BLOCK_SMALL_VRAM;
+        // 750 MiB heaps with 120 MiB free (normal multi-pool slack): skip even over target.
+        assert!(!compaction_wanted_with(750 << 20, 630 << 20, B, true, || false));
+        // 700 MiB heaps with 200 MiB free (>= 160 MiB and >= 25%) under budget: compact.
+        assert!(compaction_wanted_with(700 << 20, 500 << 20, B, true, || false));
+        // Same fragmentation while already over DXGI budget: pause to avoid WDDM PCIe paging stalls.
+        assert!(!compaction_wanted_with(700 << 20, 500 << 20, B, true, || true));
     }
 
     unsafe extern "C" {
