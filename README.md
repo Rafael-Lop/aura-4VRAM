@@ -3,12 +3,14 @@
 > **Fork of [AURA v1.1.6](https://github.com/nogueiraaaabb/aura/tree/aura-1.1.6) optimized for 4 GB and 6 GB VRAM GPUs** (automatic DXGI tiering for cards like **GTX 1650 SUPER 4 GB** and **GTX 1660 / RTX 2060 6 GB**).
 >
 > - **4 GB Tier (`< 4.25 GiB` DXGI, tested on GTX 1650 SUPER 4 GB at `1280×720` FSR Quality + FSR FG 2×):**
->   - VRAM: `4,243 MB` → **`2,860 – 3,069 MB`** (under Windows' `3,132 MB` DXGI budget, eliminating WDDM PCIe paging).
->   - AURA mip copies / frame: `8.7 – 38.6 ms` → **`1.17 ms`**.
->   - GPU frame time / FPS: `64 – 98 ms` (`10 – 18 FPS` base) → **`40.0 ms` median** (**`23.5` median / `29.6` max base FPS → ~47 – 59 FPS with FSR FG 2×**).
-> - **6 GB Tier (`4.25 – 6.25 GiB` DXGI, e.g. GTX 1660 / 1660 Super / 1660 Ti / RTX 2060 6 GB):**
->   - Keeps streamed Geometry in fast local VRAM while headroom exists (DDR4-friendly) and spills only overflow near target; moves read-only CPU-uploaded `Copies` (~210 MB) to L0; uses `16 MiB` D3D12MA texture blocks and gentle compaction (`12 tex / 8 MiB`, 6-frame cooldown).
-> - **Zero impact on >= 8 GB GPUs:** all memory policies are gated on DXGI budget `< 6.25 GiB` (`cardmem::vram_tier()`).
+>   - VRAM: `4,243 MB` → **`3,064 MB` median** (under Windows' `3,173 MB` DXGI budget, eliminating WDDM PCIe paging).
+>   - `layer: mip handles' copies`: `14.24 ms` avg / `55.4 ms` max → **`1.25 ms` avg / `2.4 ms` max** (`-99.7%` compaction thrash; `0.0 ms` GPU wait hitches).
+>   - `CS_Prop_BatchNoCull` (Wave32 HLSL replacement): #1 pass (`2.4–5.4 ms`, `10.7 ms` max) → **`0` top-5 appearances**.
+>   - `firefly` filter (`16×16 groupshared` luma cache): `-1.3 to -1.5 ms/frame` on Turing/Wave32 GPUs.
+>   - Smooth `44.5 ms` median (`22.4` base / **`~45 FPS` FG**, up to `54+ FPS` FG, max `60 ms`) in dense city police shootouts.
+> - **6 GB Tier (`4.25 – 6.25 GiB` DXGI, verified 85 min on GTX 1660 6 GB):**
+>   - **`0 / 129` VRAM budget overflows** (`4,301 MB` median / `4,717 MB` max vs `5,102 MB` budget); keeps streamed Geometry in fast local VRAM while headroom exists (DDR4-friendly) and spills only overflow near target.
+> - **Zero impact on >= 8 GB GPUs:** all VRAM memory policies are gated on DXGI budget `< 6.25 GiB` (`cardmem::vram_tier()`).
 >
 > See **[README-4GB-VRAM.md](README-4GB-VRAM.md)** for full technical details, benchmark breakdown, recommended 4 GB & 6 GB settings, and build instructions.
 

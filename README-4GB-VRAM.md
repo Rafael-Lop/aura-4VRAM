@@ -35,10 +35,13 @@ All changes are cleanly tiered by `cardmem::vram_tier()` across **12 files**:
 | **Streamed `Geometry` tiles** (`heaps.rs`, `pieces.rs`) | Always L0 (`Kind::Shared`) | Local VRAM first; spill overflow to L0 only above `target - 384 MiB` (DDR4-friendly) | Local VRAM |
 | **CPU-uploaded `Copies`** (`ownedslab.rs`, `shadow.rs`) | L0 (`PoolKind::Uploaded` + `uav_buffer_l0`) | L0 (~210 MB freed, read-only) | Local VRAM |
 | **GPU-written `owned_copy` UAVs** (`host.rs`, `ownedslab.rs`) | Local VRAM (avoids >100 ms PCIe stalls in `CS_Primary_GatherCopy`) | Local VRAM | Local VRAM |
-| **D3D12MA texture blocks** (`texheap.rs`) | `16 MiB` (`64 MiB` min free) | `16 MiB` (`64 MiB` min free) | `32 / 64 / 128 MiB` |
-| **Compaction slice & cooldown** (`mips.rs`, `maintenance.rs`) | `8 tex / 6 MiB`, 8-frame cooldown | `12 tex / 8 MiB`, 6-frame cooldown | Stock (`48 tex / 32 MiB`) |
+| **D3D12MA texture blocks** (`texheap.rs`) | `16 MiB` (`>= 160 MiB` & `>= 25%` slack; skipped when over budget) | `16 MiB` (`>= 160 MiB` & `>= 25%` slack; skipped when over budget) | `32 / 64 / 128 MiB` |
+| **Compaction slice & cooldown** (`mips.rs`, `maintenance.rs`) | `4 tex / 2 MiB`, 60-frame cooldown; paused at budget | `12 tex / 8 MiB`, 6-frame cooldown | Stock (`48 tex / 32 MiB`) |
+| **GPU detile scratch arenas** (`detile_gpu.rs`) | Capped at `1` (`16 MiB`), `0` under VRAM pressure (CPU fallback) | Stock (`3` = `48 MiB`) | Stock (`3` = `48 MiB`) |
 | **Reserve floor / Copy slab** (`cardmem.rs`, `ownedslab.rs`) | `64 MiB` / `2 MiB` | `128 MiB` / `4 MiB` | `256 MiB` / `4–8 MiB` |
 | **`3 levels down` textures** (`settings.rs`, `cardmem.rs`) | Available + auto band-0 at level 4 | Available in F10 / `settings.ini` (optional) | Available in F10 / `settings.ini` |
+| **Firefly filter (`firefly.rs`)** | `16×16` `groupshared` luma tile cache (all GPUs) | `16×16` `groupshared` luma tile cache | `16×16` `groupshared` luma tile cache |
+| **`CS_Prop_BatchNoCull` (`shaders/replace/fdd56d97a806bcca.compute.hlsl`)** | Native `[WaveSize(32)]` HLSL, zero LDS, wave-coalesced atomics (`8.3 KB` vs `44.4 KB` translated) | Same | Same |
 
 ---
 
