@@ -8,13 +8,11 @@ const RETIRED: &[&str] = &[
     "89a622617919c92a.mesh",
     "a6a6702e5c2a8ba9.mesh",
     "b7a81f5b96f4ca93.mesh",
-    // Issue #109 / #123 / #31 / #63 / #80: orphaned foliage pixel replacements (paired with the
-    // retired mesh shaders above) plus hand-written graphics-stage replacements whose constant-row
-    // user-data cbuffer reads bypass the #2811 NVIDIA USER_ZERO fix (black objects, red foliage
-    // flicker, and tree model swapping on NVIDIA).
-    "64ea0f3428db6a24.pixel",
-    "6539386abadf88c7.pixel",
-    "43e24028d4a1faef.pixel",
+    // Issue #109 / #123 / #31 / #63 / #80: hand-written graphics-stage replacements whose
+    // constant-row user-data cbuffer reads bypass the #2811 NVIDIA USER_ZERO fix (black
+    // objects, red foliage flicker, and tree model swapping on NVIDIA).
+    // NOTE: 64ea0f3428db6a24.pixel, 6539386abadf88c7.pixel, and 43e24028d4a1faef.pixel have
+    // been updated to index rows 2 & 3 dynamically via USER_ZERO (`ud[4].y`) and are re-enabled.
     "43fc2af1f70920f1.pixel",
     "456f02b52910aabc.pixel",
     "2d0cace65bc05bb2.pixel",

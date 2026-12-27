@@ -2998,15 +2998,51 @@ fn focus_click(message: u32, wparam: usize, lparam: isize) -> bool {
 }
 
 static PAD_CURSOR_HIDDEN: AtomicBool = AtomicBool::new(false);
+/// Last client `(x, y)` seen by `WM_MOUSEMOVE` (packed as `(x as u32) | ((y as u32) << 32)`),
+/// or `u64::MAX` before the first move / after focus loss. Used to ignore stationary/synthetic
+/// `WM_MOUSEMOVE` messages sent by Windows when entering the map or menus on a gamepad.
+static LAST_MOUSE_XY: AtomicU64 = AtomicU64::new(u64::MAX);
+
+fn hide_pad_cursor_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("LARP_HIDE_PAD_CURSOR")
+            .ok()
+            .and_then(|s| flag(&s))
+            .unwrap_or(true)
+    })
+}
 
 fn pad_cursor_hidden(was_hidden: bool, pad: bool, keyboard: bool, free: bool) -> bool {
     !free && !keyboard && (pad || was_hidden)
 }
 
+fn is_pad_last_input(last: Option<super::LastInput>) -> bool {
+    matches!(last, Some(super::LastInput::Pad | super::LastInput::PlayStationPad))
+}
+
+fn should_hide_pad_cursor(enabled: bool, free: bool, hidden: bool, last: Option<super::LastInput>) -> bool {
+    enabled && !free && (hidden || is_pad_last_input(last))
+}
+
+fn note_real_mouse_move(lparam: isize) -> bool {
+    let x = (lparam as u16 as i16) as i32;
+    let y = (((lparam >> 16) as u16) as i16) as i32;
+    let packed = (x as u32 as u64) | ((y as u32 as u64) << 32);
+    let prev = LAST_MOUSE_XY.swap(packed, Relaxed);
+    if prev == u64::MAX {
+        return false;
+    }
+    let px = prev as u32 as i32;
+    let py = (prev >> 32) as u32 as i32;
+    let dx = x - px;
+    let dy = y - py;
+    dx * dx + dy * dy >= 4
+}
+
 /// Refresh a stationary cursor on its owning window thread when the device changes.
 pub(super) fn update_pad_cursor(pad: bool, keyboard: bool) {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    if !*ENABLED.get_or_init(|| std::env::var("LARP_HIDE_PAD_CURSOR").is_ok_and(|s| flag(&s) == Some(true))) {
+    if !hide_pad_cursor_enabled() {
         return;
     }
     // A held stick must not take the pointer back immediately after mouse movement.
@@ -3315,6 +3351,7 @@ pub(crate) fn window_message(hwnd: *mut std::ffi::c_void, message: u32, wparam: 
     }
     if message == wm::WM_KILLFOCUS {
         PAD_CURSOR_HIDDEN.store(false, Relaxed);
+        LAST_MOUSE_XY.store(u64::MAX, Relaxed);
         super::menumouse::cancel();
         LATCHED.lose_focus();
         crate::mouselook::clear_motion();
@@ -3338,10 +3375,30 @@ pub(crate) fn window_message(hwnd: *mut std::ffi::c_void, message: u32, wparam: 
     {
         return Some(isize::from(vk >= 5));
     }
-    if message == wm::WM_SETCURSOR && PAD_CURSOR_HIDDEN.load(Relaxed) {
-        // Mouse-generated WM_SETCURSOR has a mouse message in the high word.
-        if lparam == wm::HTCLIENT as isize
-            && !user_unlocked()
+    if message == wm::WM_MOUSEMOVE && note_real_mouse_move(lparam) {
+        PAD_CURSOR_HIDDEN.store(false, Relaxed);
+        if !MENU_OPEN.load(Relaxed) {
+            super::note_input(super::LastInput::KeyboardMouse);
+        }
+    }
+    if matches!(
+        message,
+        wm::WM_LBUTTONDOWN
+            | wm::WM_RBUTTONDOWN
+            | wm::WM_MBUTTONDOWN
+            | wm::WM_XBUTTONDOWN
+            | wm::WM_MOUSEWHEEL
+    ) {
+        PAD_CURSOR_HIDDEN.store(false, Relaxed);
+    }
+    let hide_pad_cur = should_hide_pad_cursor(
+        hide_pad_cursor_enabled(),
+        user_unlocked(),
+        PAD_CURSOR_HIDDEN.load(Relaxed),
+        super::last_input(),
+    );
+    if message == wm::WM_SETCURSOR && hide_pad_cur {
+        if (lparam & 0xFFFF) as u32 == wm::HTCLIENT
             // SAFETY: plain Win32 query on the window thread.
             && unsafe { wm::GetForegroundWindow() } == hwnd
         {
@@ -3349,7 +3406,6 @@ pub(crate) fn window_message(hwnd: *mut std::ffi::c_void, message: u32, wparam: 
             unsafe { wm::SetCursor(std::ptr::null_mut()) };
             return Some(1);
         }
-        PAD_CURSOR_HIDDEN.store(false, Relaxed);
     }
     if !enabled() {
         return None;
@@ -3367,12 +3423,18 @@ pub(crate) fn window_message(hwnd: *mut std::ffi::c_void, message: u32, wparam: 
     {
         super::note_input(super::LastInput::KeyboardMouse);
     }
-    // The title's menus and map: the cursor shows and is theirs.
+    // The title's menus and map: the cursor shows for mouse users, but stays hidden while
+    // navigating on a gamepad until the mouse actually moves or clicks.
     let ui = crate::mouselook::ui_mode();
     if ui != UiMode::None {
         match message {
             wm::WM_SETCURSOR if (lparam & 0xFFFF) as u32 == wm::HTCLIENT => {
-                show_arrow();
+                if hide_pad_cur {
+                    // SAFETY: on the window thread, only over our client area.
+                    unsafe { wm::SetCursor(std::ptr::null_mut()) };
+                } else {
+                    show_arrow();
+                }
                 return Some(1);
             }
             _ => {
@@ -5354,6 +5416,12 @@ mod tests {
         assert!(!pad_cursor_hidden(true, false, true, false));
         assert!(!pad_cursor_hidden(true, true, false, true));
         assert!(!pad_cursor_hidden(false, false, false, false));
+        use super::super::LastInput;
+        assert!(should_hide_pad_cursor(true, false, false, Some(LastInput::Pad)));
+        assert!(should_hide_pad_cursor(true, false, false, Some(LastInput::PlayStationPad)));
+        assert!(!should_hide_pad_cursor(true, false, false, Some(LastInput::KeyboardMouse)));
+        assert!(!should_hide_pad_cursor(true, true, true, Some(LastInput::Pad)));
+        assert!(!should_hide_pad_cursor(false, false, true, Some(LastInput::Pad)));
     }
 
     #[test]

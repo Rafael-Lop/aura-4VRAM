@@ -1550,6 +1550,22 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
         );
         return None;
     }
+    // Ensure pixel replacements using the #2811 USER_ZERO workaround (`ud[4].y` = dword 17)
+    // still receive a zero-initialized dword 17 on non-NVIDIA hosts (e.g. AMD).
+    if stage == "pixel"
+        && matches!(hash, "43e24028d4a1faef" | "64ea0f3428db6a24" | "6539386abadf88c7")
+        && !with
+            .user_data
+            .iter()
+            .any(|u| u.root == RootType::Other(larp_shader::emit::USER_ZERO))
+    {
+        with.user_data.push(UserData {
+            index: 17,
+            slot: 0,
+            root: RootType::Other(larp_shader::emit::USER_ZERO),
+            dword: 0,
+        });
+    }
     *host = with;
     host.dxil = file.bytes.clone();
     // The replacement's own code says how it reads its views: no place is

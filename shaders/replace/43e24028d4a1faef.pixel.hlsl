@@ -22,7 +22,7 @@
 
 cbuffer UserData : register(b0, space0)
 {
-    uint4 ud[4];
+    uint4 ud[5];
 };
 
 ByteAddressBuffer t_tables : register(t252, space1);
@@ -97,10 +97,14 @@ struct PSOutput
 
 PSOutput main(PSInput input)
 {
-    const uint tabA   = ud[2].x;
-    const uint tabB   = ud[2].y;
-    const uint tabC   = ud[2].z;
-    const uint matOff = ud[3].z;
+    // #2811 NVIDIA root-constant stale-row workaround: ud[4].y is USER_ZERO (0 at runtime,
+    // unknown at compile time) so rows 2 and 3 are indexed dynamically.
+    const uint  z      = ud[4].y;
+    const uint4 row2   = ud[2u + z];
+    const uint  tabA   = row2.x;
+    const uint  tabB   = row2.y;
+    const uint  tabC   = row2.z;
+    const uint  matOff = ud[3u + z].z;
 
     // 1. Vectorized load of all 5 material texture slots (matOff + 0, +4, +12, +16, +20).
     uint matBase;
