@@ -111,6 +111,16 @@ pub(crate) fn abi_wide_loads() -> bool {
     *ON.get_or_init(|| crate::emit::lower::env_switch_on("LARP_ABI_WIDE_LOADS"))
 }
 
+/// `LARP_CBV_WIDE_LOADS` (default on; `0`, `off` or `false` turns it off):
+/// extends 16-byte block-local raw SRV load coalescing (`raw_load_terms_offset`)
+/// to constant-buffer struct offsets (`cbufferLoadLegacy`) and 4-byte-strided
+/// struct-array indices (`idx * stride`, `stride % 4 == 0`), merging back-to-back
+/// `float2`/`float3`/`float4` material and light buffer reads.
+pub(crate) fn cbv_wide_loads() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::emit::lower::env_switch_on("LARP_CBV_WIDE_LOADS"))
+}
+
 /// `LARP_NEXTGEN_CODEGEN` (default on; `0`, `off` or `false` turns it off):
 /// strengthened float finiteness bounds (dot/wave/quad/clamped min-max/exp/log),
 /// aligned 16-byte tagged-heap raw load widening, and exact algebraic/clamp/select
@@ -9304,6 +9314,16 @@ impl Module {
                 .copied()
                 .find(|&bits| terms.iter().all(|&v| self.low_bits_zero(v, bits, 6)))
                 .map(|bits| 1 << bits);
+            if alignment.is_none()
+                && self.pixel_stage
+                && self.abi_wide()
+                && cbv_wide_loads()
+                && terms
+                    .iter()
+                    .all(|&v| self.low_bits_zero(v, 4, 6) || self.is_struct_base(v))
+            {
+                alignment = Some(16);
+            }
             if alignment.is_none() {
                 if tagged_shift {
                     return (vec![at], 0, false, None, None);
@@ -9957,11 +9977,108 @@ impl Module {
         changed
     }
 
+    /// Whether `v` is a constant-buffer / user-data scalar offset (`matOff` from
+    /// `cbufferLoadLegacy`) or a 4-byte-strided struct-array offset (`idx * stride`).
+    fn is_struct_base(&self, v: V) -> bool {
+        match self.op_of(v) {
+            Some(&Op::Extract(src, 0..=3)) => {
+                self.call_args(src, "dx.op.cbufferLoadLegacy.i32").is_some()
+                    || self.call_args(src, "dx.op.cbufferLoadLegacy.f32").is_some()
+            }
+            Some(&Op::Bin(Bin::Mul, a, b)) => [a, b].into_iter().any(|k| {
+                self.int_k(k)
+                    .is_some_and(|(bits, s)| bits == 32 && (16..=4096).contains(&s) && s % 4 == 0)
+            }),
+            _ => false,
+        }
+    }
+
+    fn split_aligned_struct_offset(&self, terms: &mut [V], offset: &mut u32) -> Option<u32> {
+        let cbv_wide = self.pixel_stage && self.abi_wide() && cbv_wide_loads();
+        for t in terms.iter_mut() {
+            if let Some(&Op::Bin(Bin::Add, p, q)) = self.op_of(*t) {
+                let pair = if let Some((32, k)) = self.int_k(q) {
+                    Some((p, k as u32))
+                } else if let Some((32, k)) = self.int_k(p) {
+                    Some((q, k as u32))
+                } else {
+                    None
+                };
+                if let Some((root, k)) = pair
+                    && k > 0
+                    && k < 0x1000_0000
+                    && k.is_multiple_of(4)
+                {
+                    let a = if self.low_bits_zero(root, 4, 8)
+                        || (cbv_wide && self.is_struct_base(root))
+                    {
+                        Some(16u32)
+                    } else if self.low_bits_zero(root, 3, 8) {
+                        Some(8u32)
+                    } else {
+                        None
+                    };
+                    if let Some(a) = a
+                        && (*offset == 0 || (k.is_multiple_of(a) && *offset < a))
+                        && let Some(new_off) = offset.checked_add(k)
+                    {
+                        *t = root;
+                        *offset = new_off;
+                        return Some(a);
+                    }
+                }
+            }
+        }
+        // Match offset-0 struct reads (`base` without `+ 0`) into the same
+        // `align_block = Some(16)` bucket as `base + 4`, `base + 8`, `base + 12`
+        // when `split_byte_address` could not prove 16-byte alignment on `base`.
+        if cbv_wide
+            && *offset == 0
+            && terms.len() == 1
+            && self.is_struct_base(terms[0])
+            && !self.low_bits_zero(terms[0], 4, 8)
+        {
+            return Some(16u32);
+        }
+        None
+    }
+
     fn raw_load_terms_offset(
         &self,
         v: V,
         allow_shifted: bool,
     ) -> Option<(Vec<V>, u32, bool, Option<V>, Option<u32>)> {
+        // Also recognize `add(UMin(inner, sub(0x7fff_ffc0, shift)), shift)` produced
+        // by `share_view_shift_bounds`, which is bit-exact with
+        // `UMin(UMax(inner, inner + shift), 0x7fff_ffc0)`.
+        let shared_shifted = if allow_shifted
+            && let Some(&Op::Bin(Bin::Add, a, b)) = self.op_of(v)
+        {
+            [(a, b), (b, a)].into_iter().find_map(|(u_cand, s_cand)| {
+                let (x, y) = self.binary_i32_operands(self.op_of(u_cand)?, 40)?;
+                [(x, y), (y, x)].into_iter().find_map(|(inner, lim)| {
+                    if let Some(&Op::Bin(Bin::Sub, k_lim, s)) = self.op_of(lim)
+                        && s == s_cand
+                        && self.int_k(k_lim) == Some((32, 0x7fff_ffc0))
+                        && self.unsigned_max(s_cand, 32, 8) <= CONSTANTS_REACH
+                    {
+                        Some((inner, s_cand))
+                    } else {
+                        None
+                    }
+                })
+            })
+        } else {
+            None
+        };
+        if let Some((base, shift)) = shared_shifted {
+            let mut terms = Vec::new();
+            let mut offset = 0u32;
+            self.split_byte_address(base, 6, &mut terms, &mut offset);
+            let align_block = self.split_aligned_struct_offset(&mut terms, &mut offset);
+            terms.sort_unstable();
+            return Some((terms, offset, true, Some(shift), align_block));
+        }
         if let Some(op) = self.op_of(v)
             && let Some((inner, 0x7fff_ffc0)) = self.umin_limit(op)
         {
@@ -9993,51 +10110,19 @@ impl Module {
             let mut terms = Vec::new();
             let mut offset = 0u32;
             self.split_byte_address(base, 6, &mut terms, &mut offset);
-            let mut align_block = None;
-            for t in &mut terms {
-                if let Some(&Op::Bin(Bin::Add, p, q)) = self.op_of(*t) {
-                    let pair = if let Some((32, k)) = self.int_k(q) {
-                        Some((p, k as u32))
-                    } else if let Some((32, k)) = self.int_k(p) {
-                        Some((q, k as u32))
-                    } else {
-                        None
-                    };
-                    if let Some((root, k)) = pair
-                        && k > 0
-                        && k < 0x1000_0000
-                        && k.is_multiple_of(4)
-                    {
-                        let a = if self.low_bits_zero(root, 4, 8) {
-                            Some(16u32)
-                        } else if self.low_bits_zero(root, 3, 8) {
-                            Some(8u32)
-                        } else {
-                            None
-                        };
-                        if let Some(a) = a
-                            && (offset == 0 || (k.is_multiple_of(a) && offset < a))
-                            && let Some(new_off) = offset.checked_add(k)
-                        {
-                            *t = root;
-                            offset = new_off;
-                            align_block = Some(a);
-                            break;
-                        }
-                    }
-                }
-            }
+            let align_block = self.split_aligned_struct_offset(&mut terms, &mut offset);
             terms.sort_unstable();
             return Some((terms, offset, true, shift_guard, align_block));
         }
         let mut terms = Vec::new();
         let mut offset = 0u32;
         self.split_byte_address(v, 6, &mut terms, &mut offset);
-        if terms.len() == 1 && terms[0] == v && offset == 0 {
+        let align_block = self.split_aligned_struct_offset(&mut terms, &mut offset);
+        if align_block.is_none() && terms.len() == 1 && terms[0] == v && offset == 0 {
             return Some((terms, 0, false, None, None));
         }
         terms.sort_unstable();
-        Some((terms, offset, false, None, None))
+        Some((terms, offset, false, None, align_block))
     }
 
     /// Collapses nested `select` chains and factors common outer `select`/`and`/`or`
@@ -16559,6 +16644,123 @@ mod pr3145_tests {
             })
             .collect();
         assert_eq!(lanes, vec![3, 0, 2, 1, 0, 0, 0, 2]);
+    }
+
+    #[test]
+    fn pixel_cbv_struct_loads_coalesce_inside_16b_blocks_not_across() {
+        for pixel_stage in [true, false] {
+            let Kit { mut m, b, writes, .. } = kit();
+            m.pixel_stage = pixel_stage;
+            let i1t = m.int(1);
+            let i8t = m.int(8);
+            let i32t = m.int(32);
+            let f32t = m.float();
+            let bind_ty = m.named_struct("dx.types.ResBind", vec![i32t, i32t, i32t, i8t]);
+            let props_ty = m.named_struct("dx.types.ResourceProperties", vec![i32t, i32t]);
+            let cbuf_ret = m.named_struct("dx.types.CBufRet.i32", vec![i32t; 4]);
+            let res_ret =
+                m.named_struct("dx.types.ResRet.f32", vec![f32t, f32t, f32t, f32t, i32t]);
+            let create_ty = m.func_ty(i32t, vec![i32t, bind_ty, i32t, i1t]);
+            let create = m.function(
+                "dx.op.createHandleFromBinding",
+                create_ty,
+                Some(Attr::ReadNone),
+                false,
+            );
+            let ann_ty = m.func_ty(i32t, vec![i32t, i32t, props_ty]);
+            let annotate = m.function(
+                "dx.op.annotateHandle",
+                ann_ty,
+                Some(Attr::ReadNone),
+                false,
+            );
+            let cbuf_ty = m.func_ty(cbuf_ret, vec![i32t, i32t, i32t]);
+            let cbuf_fn = m.function(
+                "dx.op.cbufferLoadLegacy.i32",
+                cbuf_ty,
+                Some(Attr::ReadOnly),
+                false,
+            );
+            let load_ty = m.func_ty(res_ret, vec![i32t, i32t, i32t, i32t, i8t, i32t]);
+            let load_fn = m.function(
+                "dx.op.rawBufferLoad.f32",
+                load_ty,
+                Some(Attr::ReadOnly),
+                false,
+            );
+            let bin_ty = m.func_ty(i32t, vec![i32t, i32t, i32t]);
+            let bin_fn = m.function(
+                "dx.op.binary.i32",
+                bin_ty,
+                Some(Attr::ReadNone),
+                false,
+            );
+            let k0 = m.i32(0);
+            let k1 = m.i32(1);
+            let eleven = m.i32(11);
+            let thirteen = m.i32(13);
+            let srv_kind = m.i8(0);
+            let cbv_kind = m.i8(2);
+            let cb_bind = m.aggregate(bind_ty, &[k0, k0, k1, cbv_kind]);
+            let srv_bind = m.aggregate(bind_ty, &[k0, k0, k1, srv_kind]);
+            let cb_props = m.aggregate(props_ty, &[thirteen, k0]);
+            let srv_props = m.aggregate(props_ty, &[eleven, k0]);
+            let op_create = m.i32(217);
+            let op_ann = m.i32(216);
+            let op_cb = m.i32(59);
+            let op_load = m.i32(139);
+            let op_umin = m.i32(40);
+            let limit = m.i32(0x7fff_ffc0);
+            let undef = m.undef(i32t);
+            let mask1 = m.i8(1);
+            let align4 = m.i32(4);
+            let non_unif = m.bool(false);
+
+            let cb_raw = m.call(b, create, vec![op_create, cb_bind, k0, non_unif]);
+            let cb_h = m.call(b, annotate, vec![op_ann, cb_raw, cb_props]);
+            let srv_raw = m.call(b, create, vec![op_create, srv_bind, k0, non_unif]);
+            let srv_h = m.call(b, annotate, vec![op_ann, srv_raw, srv_props]);
+            let cb_row = m.call(b, cbuf_fn, vec![op_cb, cb_h, k0]);
+            let mat_off = m.extract(b, cb_row, 0);
+
+            let mut vals = Vec::new();
+            for off in [800u32, 804, 808, 816] {
+                let k = m.i32(off);
+                let addr = m.bin(b, Bin::Add, mat_off, k);
+                let clamped = m.call(b, bin_fn, vec![op_umin, addr, limit]);
+                let ld = m.call(b, load_fn, vec![op_load, srv_h, clamped, undef, mask1, align4]);
+                let ef = m.extract(b, ld, 0);
+                vals.push(m.cast(b, Cast::Bitcast, ef, i32t));
+            }
+            m.call(b, writes, vec![vals[0], vals[1]]);
+            m.call(b, writes, vec![vals[2], vals[3]]);
+
+            m.optimise(WIDE | DEAD | FOLD | REUSE);
+
+            let masks: Vec<u64> = m.blocks[b]
+                .body
+                .iter()
+                .filter_map(|&id| match &m.insts[id as usize].op {
+                    Op::Call(f, args) if m.funcs[*f as usize].name == "dx.op.rawBufferLoad.f32" => {
+                        Some(m.int_k(args[4]).unwrap().1)
+                    }
+                    _ => None,
+                })
+                .collect();
+            if pixel_stage {
+                assert_eq!(
+                    masks,
+                    vec![7, 1],
+                    "pixel stage should merge 800..808 into mask=7 and keep 816 separate"
+                );
+            } else {
+                assert_eq!(
+                    masks,
+                    vec![1, 1, 1, 1],
+                    "compute stage must preserve unconstrained scalar wrap"
+                );
+            }
+        }
     }
 
     #[test]
