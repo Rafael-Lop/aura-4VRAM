@@ -1370,7 +1370,7 @@ enum Of {
 }
 
 /// One of our pictures to show.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Shown {
     Generated(usize),
     Kept,
@@ -1429,6 +1429,9 @@ struct Cadence {
     interval: Option<Duration>,
     kept: Option<Instant>,
     paired: bool,
+    /// Total output steps per title frame (`each + 1`, e.g. 2 for 2x, 4 for 4x)
+    /// of the last paired cycle. Zero behaves as 2.
+    steps: u32,
 }
 
 impl Cadence {
@@ -1446,20 +1449,50 @@ impl Cadence {
         Some(sample)
     }
 
-    fn permit(&self, now: Instant, _caught_up: bool) -> bool {
+    fn tolerance(&self, interval: Duration) -> Duration {
+        let steps = self.steps.max(2);
+        interval / (2 * steps)
+    }
+
+    fn permit(&self, now: Instant, caught_up: bool) -> bool {
         let Some(interval) = self.interval else { return false };
-        // `catch_up()` now drains due queued pictures instead of dropping them.
+        // If `catch_up()` just claimed a late kept picture at this title arrival,
+        // skip generating this frame so the next frame re-centers cleanly instead
+        // of presenting Kept and Generated(0) back-to-back.
+        if caught_up {
+            return false;
+        }
         let Some(kept) = self.kept else { return true };
         let elapsed = now.saturating_duration_since(kept);
-        let tolerance = interval / 4;
+        let tolerance = self.tolerance(interval);
         // A real-only recovery breaks the pair. Its next arrival may be a
         // full interval later, so only enforce the lower bound in that case.
         elapsed >= tolerance && (!self.paired || elapsed <= interval - tolerance)
     }
 
     fn earliest_real(&self) -> Option<Instant> {
-        self.kept?.checked_add(self.interval? / 4)
+        let interval = self.interval?;
+        self.kept?.checked_add(self.tolerance(interval))
     }
+}
+
+/// Schedules the remaining pictures of a generated cycle after `Generated(0)`
+/// was just presented (`first`): `Generated(1..each)` at steps `1..each` of
+/// `steps = each + 1`, then `Kept` at step `each` of `steps`, leaving one full
+/// step (`1 / steps`) between `Kept` and the next title frame's `Generated(0)`.
+///
+/// At 2x (`each = 1, steps = 2`), this queues only `Kept` at `interval / 2`.
+fn schedule_waiting(first: Show, interval: Duration, each: u32) -> Option<Vec<(Shown, Instant)>> {
+    if each == 0 {
+        return None;
+    }
+    let steps = each + 1;
+    let mut queued = Vec::with_capacity(each as usize);
+    for index in 1..each {
+        queued.push((Shown::Generated(index as usize), first.due_at_step(interval, index, steps)?));
+    }
+    queued.push((Shown::Kept, first.due_at_step(interval, each, steps)?));
+    Some(queued)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1736,7 +1769,7 @@ impl Presenting {
                 }
                 to(&mut state, D3D12_RESOURCE_STATE_PRESENT);
             }
-        }, |cadence| shown == Shown::Kept || cadence.permit(Instant::now(), false));
+        }, |cadence| !matches!(shown, Shown::Generated(0)) || cadence.permit(Instant::now(), false));
         if !ran {
             return Show::NotSubmitted;
         }
@@ -1819,33 +1852,36 @@ impl Presenting {
 
     // Both claimants hold PRESENTING through the deadline and DXGI call.
     fn catch_up(&mut self, host: &Host) -> bool {
-        let Some((_, due)) = self.waiting.back().copied() else { return false };
+        if self.waiting.is_empty() {
+            return false;
+        }
         self.reap();
-        // At 3x/4x the title can arrive before the pacer drained all queued
-        // generated pictures. Show the ones already due instead of dropping
-        // them, so a busy frame does not collapse 4x down to ~2x.
+        // Drain every queued entry so `present()` never overwrites pictures
+        // still referenced by `waiting` and never stacks duplicate `Kept`s.
+        // Show any generated pictures already due; cancel still-future
+        // intermediate generated ones, then wait for and show `Kept` once.
+        let mut kept_due = None;
         let now = Instant::now();
-        while let Some((shown, at)) = self.waiting.front().copied() {
-            if at > now {
-                break;
-            }
-            self.waiting.pop_front();
+        while let Some((shown, at)) = self.waiting.pop_front() {
             match shown {
-                Shown::Kept => {
-                    self.kept(host, true);
-                }
                 Shown::Generated(_) => {
-                    self.show(host, shown, true);
+                    if at <= now {
+                        self.show(host, shown, true);
+                    } else {
+                        CANCELED.fetch_add(1, Relaxed);
+                    }
+                }
+                Shown::Kept => {
+                    kept_due = Some(at);
                 }
             }
         }
-        wait_for_picture(due);
-        LATE.fetch_add(1, Relaxed);
-        tracing::trace!(?due, wake = ?Instant::now(), "FSR kept picture claimed by title");
-        if !self.waiting.is_empty() {
-            return true;
+        if let Some(due) = kept_due {
+            wait_for_picture(due);
+            LATE.fetch_add(1, Relaxed);
+            tracing::trace!(?due, wake = ?Instant::now(), "FSR kept picture claimed by title");
+            self.kept(host, true);
         }
-        self.kept(host, true);
         true
     }
 
@@ -2456,7 +2492,7 @@ pub(crate) fn present(
     let steps = each + 1;
     let interval = p.cadence.interval;
     let first = p.show(host, Shown::Generated(0), true);
-    let Some(first_due) = interval.and_then(|interval| first.due_at_step(interval, 1, steps)) else {
+    let Some(queued) = interval.and_then(|interval| schedule_waiting(first, interval, each)) else {
         DROPPED.fetch_add(1, Relaxed);
         p.cut();
         return match first {
@@ -2468,19 +2504,11 @@ pub(crate) fn present(
             _ => p.real_only(host, "generated picture rejected or unavailable"),
         };
     };
-    if let Show::Called { returned, .. } = first {
-        tracing::trace!(?first_due, ?returned, already_due = returned >= first_due, "FSR kept deadline");
+    if let (Show::Called { returned, .. }, Some((_, first_due))) = (first, queued.first()) {
+        tracing::trace!(?first_due, ?returned, already_due = returned >= *first_due, "FSR kept deadline");
     }
-    if let Some(interval) = interval {
-        for index in 1..each as usize {
-            if let Some(at) = first.due_at_step(interval, index as u32 + 1, steps) {
-                p.waiting.push_back((Shown::Generated(index), at));
-            }
-        }
-        if let Some(at) = first.due_at_step(interval, steps, steps) {
-            p.waiting.push_back((Shown::Kept, at));
-        }
-    }
+    p.cadence.steps = steps;
+    p.waiting.extend(queued);
     // Before the pacer can take the kept picture and find its present failed.
     let backend = match generator {
         Generator::Mvfg => Backend::Mvfg,
@@ -3332,7 +3360,7 @@ mod tests {
                     cadence.kept = Some(due);
                     cadence.paired = true;
                     assert!(!cadence.permit(due, false));
-                    assert!(cadence.permit(due + us(period / 2), true));
+                    assert!(!cadence.permit(due + us(period / 2), true));
                     assert!(cadence.permit(entry + us(period), false));
                     assert!(!cadence.permit(due + us(period), false));
                 }
@@ -3342,24 +3370,52 @@ mod tests {
 
     #[test]
     fn even_steps_split_the_interval_for_every_multiplier() {
-        use super::{Duration, Instant, Show};
+        use super::{Cadence, Duration, Instant, Show, Shown, schedule_waiting};
         let us = Duration::from_micros;
         let t = Instant::now();
         let show = Show::Called { entered: t, returned: t, hr: 0 };
         assert_eq!(show.due(us(20000)), Some(t + us(10000)));
         assert_eq!(show.due_at_step(us(20000), 1, 2), show.due(us(20000)));
-        for steps in [3u32, 4] {
+        // 2x: Gen(0) at 0, Kept at 1/2 interval, next Gen(0) at 2/2.
+        assert_eq!(schedule_waiting(show, us(40000), 1), Some(vec![(Shown::Kept, t + us(20000))]));
+        // 3x: Gen(0) at 0, Gen(1) at 1/3, Kept at 2/3, next Gen(0) at 3/3.
+        assert_eq!(
+            schedule_waiting(show, us(36000), 2),
+            Some(vec![(Shown::Generated(1), t + us(12000)), (Shown::Kept, t + us(24000))])
+        );
+        // 4x: Gen(0) at 0, Gen(1) at 1/4, Gen(2) at 2/4, Kept at 3/4, next Gen(0) at 4/4.
+        assert_eq!(
+            schedule_waiting(show, us(40000), 3),
+            Some(vec![
+                (Shown::Generated(1), t + us(10000)),
+                (Shown::Generated(2), t + us(20000)),
+                (Shown::Kept, t + us(30000)),
+            ])
+        );
+        // Healthy 2x, 3x, and 4x cycles all pass Cadence::permit when the next
+        // title frame arrives one step after Kept.
+        for each in [1u32, 2, 3] {
+            let steps = each + 1;
             let interval = us(12000 * u64::from(steps));
-            let dues: Vec<_> = (1..=steps).map(|step| show.due_at_step(interval, step, steps)).collect();
-            let expected: Vec<_> = (1..=steps).map(|step| Some(t + us(12000 * u64::from(step)))).collect();
-            assert_eq!(dues, expected);
+            let queued = schedule_waiting(show, interval, each).unwrap();
+            let kept_at = queued.last().unwrap().1;
+            let mut cadence = Cadence::default();
+            cadence.interval = Some(interval);
+            cadence.kept = Some(kept_at);
+            cadence.paired = true;
+            cadence.steps = steps;
+            let next_title = t + interval;
+            assert!(cadence.permit(next_title, false), "expected permit for {steps}x");
+            assert!(!cadence.permit(next_title, true), "catch-up must skip generation for {steps}x");
+            assert!(!cadence.permit(kept_at, false), "zero gap must not permit for {steps}x");
         }
+        assert_eq!(schedule_waiting(show, us(20000), 0), None);
         assert_eq!(show.due_at_step(us(20000), 0, 4), None);
         assert_eq!(show.due_at_step(us(20000), 5, 4), None);
         assert_eq!(show.due_at_step(us(20000), 1, 0), None);
         let failed = Show::Called { entered: t, returned: t, hr: -1 };
-        assert_eq!(failed.due_at_step(us(20000), 1, 4), None);
-        assert_eq!(Show::NotSubmitted.due_at_step(us(20000), 1, 4), None);
+        assert_eq!(schedule_waiting(failed, us(20000), 1), None);
+        assert_eq!(schedule_waiting(Show::NotSubmitted, us(20000), 1), None);
     }
 
     #[test]
