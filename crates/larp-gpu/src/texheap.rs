@@ -331,18 +331,21 @@ fn compaction_wanted_with(
     if block == 0 {
         return false;
     }
-    // On 4 GB GPUs (16 MiB blocks across 5 pools), normal multi-pool slack is
-    // 70-150 MiB. Compacting against mild slack while over budget wastes PCIe
-    // bandwidth, EXCEPT when >= 224 MiB (>= 25%) of dead holes are trapped in
-    // texheap: allow gentle recovery (2 MiB / 4 tex / 60-frame cooldown) so
-    // 300-450 MiB of empty holes cannot trap card_mb over budget indefinitely.
+    // On 4 GB / 6 GB GPUs (16 MiB blocks across 5 pools), normal multi-pool slack
+    // is 70-120 MiB. Under budget, wait for >= 160 MiB (>= 25%) so we never churn
+    // healthy pools. Once over the DXGI budget, allow gentle recovery starting at
+    // >= 128 MiB (>= 15%) so 150-450 MiB of dead holes in city driving cannot pin
+    // card_mb over budget indefinitely.
     if block <= BLOCK_SMALL_VRAM {
         const SMALL_MIN_FREE: u64 = 160 << 20;
-        const SMALL_EMERGENCY_FREE: u64 = 224 << 20;
-        if free < SMALL_MIN_FREE || free * 4 < heaps {
+        const SMALL_OVER_BUDGET_FREE: u64 = 128 << 20;
+        if free < SMALL_OVER_BUDGET_FREE {
             return false;
         }
-        return !over_budget() || free >= SMALL_EMERGENCY_FREE;
+        if free >= SMALL_MIN_FREE && free * 4 >= heaps {
+            return true;
+        }
+        return free * 20 >= heaps * 3 && over_budget();
     }
     if free < 2 * block {
         return false;
@@ -479,19 +482,22 @@ mod tests {
     }
 
     #[test]
-    fn small_vram_compaction_skips_normal_slack_and_over_budget() {
+    fn small_vram_compaction_skips_normal_slack_and_recovers_over_budget_holes() {
         const B: u64 = BLOCK_SMALL_VRAM;
-        // 750 MiB heaps with 120 MiB free (normal multi-pool slack): skip even over target.
+        // 750 MiB heaps with 120 MiB free (normal multi-pool slack): skip even over budget.
         assert!(!compaction_wanted_with(750 << 20, 630 << 20, B, true, || false));
-        // 700 MiB heaps with 200 MiB free (>= 160 MiB and >= 25%) under budget: compact.
+        assert!(!compaction_wanted_with(750 << 20, 630 << 20, B, true, || true));
+        // 700 MiB heaps with 200 MiB free (>= 160 MiB and >= 25%): compact under or over budget.
         assert!(compaction_wanted_with(700 << 20, 500 << 20, B, true, || false));
-        // Mild slack (200 MiB < 224 MiB) while over DXGI budget: pause to avoid PCIe thrashing.
-        assert!(!compaction_wanted_with(700 << 20, 500 << 20, B, true, || true));
-        // Severe stranded holes (>= 224 MiB and >= 25%, e.g. 315 MiB of 1068 MiB) even over budget:
-        // allow gentle recovery so dead holes do not lock card_mb over budget forever.
+        assert!(compaction_wanted_with(700 << 20, 500 << 20, B, true, || true));
+        // Real 4 GB city log (916 MiB heaps, 739 MiB taken = 177 MiB / 19.3% free):
+        // skip while under budget (< 25%), recover once over DXGI budget (>= 128 MiB and >= 15%).
+        assert!(!compaction_wanted_with(916 << 20, 739 << 20, B, true, || false));
+        assert!(compaction_wanted_with(916 << 20, 739 << 20, B, true, || true));
+        // Severe stranded holes (315 MiB of 1068 MiB = 29.5%) recover over budget.
         assert!(compaction_wanted_with(1068 << 20, 751 << 20, B, true, || true));
-        // Still skip if >= 224 MiB free is under 25% of huge heaps.
-        assert!(!compaction_wanted_with(1200 << 20, 960 << 20, B, true, || true));
+        // Still skip over budget if >= 128 MiB free is under 15% of huge heaps (140 / 1000 = 14%).
+        assert!(!compaction_wanted_with(1000 << 20, 860 << 20, B, true, || true));
     }
 
     unsafe extern "C" {

@@ -2969,10 +2969,11 @@ const COMPACT_MOST_TEXTURES: usize = 48;
 const COMPACT_CALM_BYTES: u64 = 8 << 20;
 const COMPACT_CALM_TEXTURES: usize = 12;
 /// Gentle compaction slices and frame cooldowns for 4 GB and 6 GB GPUs so
-/// texture relocations never cause multi-millisecond `layer: mip handles' copies` hitches.
-const COMPACT_SMALL_VRAM_BYTES: u64 = 2 << 20;
-const COMPACT_SMALL_VRAM_TEXTURES: usize = 4;
-const COMPACT_SMALL_VRAM_COOLDOWN_FRAMES: u64 = 60;
+/// texture relocations reclaim stranded holes cleanly without multi-millisecond
+/// `layer: mip handles' copies` hitches.
+const COMPACT_SMALL_VRAM_BYTES: u64 = 4 << 20;
+const COMPACT_SMALL_VRAM_TEXTURES: usize = 8;
+const COMPACT_SMALL_VRAM_COOLDOWN_FRAMES: u64 = 20;
 const COMPACT_MEDIUM_VRAM_BYTES: u64 = 8 << 20;
 const COMPACT_MEDIUM_VRAM_TEXTURES: usize = 12;
 const COMPACT_MEDIUM_VRAM_COOLDOWN_FRAMES: u64 = 6;
