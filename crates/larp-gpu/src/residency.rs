@@ -282,6 +282,128 @@ pub(crate) fn timing_counts() -> [u64; 4] {
     TIMING.each_ref().map(|c| c.load(Ordering::Relaxed))
 }
 
+// ---------------------------------------------------------------------------
+// Tiered WDDM residency priorities (`ID3D12Device1::SetResidencyPriority`).
+// Adapted from Darner PR #1180 (Baphomet) & Vodka Continued v1.1.0:
+//
+// - `Priority::Critical` (`D3D12_RESIDENCY_PRIORITY_HIGH`, `0xA001_0000`):
+//   committed render targets, depth-stencil buffers, frame-generation surfaces,
+//   card-local buffer heaps (`heaps::Kind::Card`), and the 174 MB copy of the
+//   title's graphics heap (`TITLE_HEAP_COPY` / `FedHeap`) read by every frame.
+// - `Priority::Elevated` (`0x9000_0000`, midpoint between NORMAL and HIGH):
+//   committed UAV textures and committed shader-writable card buffers.
+// - Untouched `NORMAL`: streamed read-only textures, so WDDM evicts cold
+//   textures before hot frame targets or `FedHeap` on 4–6 GB cards.
+// - `Priority::Low` (`D3D12_RESIDENCY_PRIORITY_LOW`): L0 system-RAM upload,
+//   readback and shared heaps/buffers.
+//
+// NEVER call `set_resource` on placed or reserved resources (D3D12 forbids it
+// and returns `DXGI_ERROR_INVALID_CALL`); set priority on their owning `ID3D12Heap`.
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Priority {
+    Critical,
+    Elevated,
+    Low,
+}
+
+/// The tier of the 174 MB copy of the title's graphics heap (`FedHeap`:
+/// `Host::uav_buffer_in_heap`, `Host::uav_buffer_in_mapped_heap`).
+///
+/// Windows `VidMm` treats any value below `D3D12_RESIDENCY_PRIORITY_HIGH` as
+/// `NORMAL`, so an `Elevated` (`0x9000_0000`) heap gets evicted to system RAM
+/// over PCIe whenever a card near its budget allocates a new `HIGH` heap.
+pub(crate) const TITLE_HEAP_COPY: Priority = Priority::Critical;
+
+impl Priority {
+    #[inline]
+    pub(crate) const fn raw(self) -> D3D12_RESIDENCY_PRIORITY {
+        match self {
+            Self::Critical => D3D12_RESIDENCY_PRIORITY_HIGH,
+            Self::Elevated => D3D12_RESIDENCY_PRIORITY(0x9000_0000u32 as i32),
+            Self::Low => D3D12_RESIDENCY_PRIORITY_LOW,
+        }
+    }
+}
+
+/// `[applied_ok, applied_err]` for diagnostics.
+static PRIO_COUNTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+fn priority_flag_on(val: Option<&str>) -> bool {
+    !val.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+fn priority_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        if crate::host::on_wine() {
+            return false;
+        }
+        let val = std::env::var("LARP_RESIDENCY_PRIORITY").ok();
+        let on = priority_flag_on(val.as_deref());
+        tracing::info!(on, "residency: tiered WDDM residency priority (LARP_RESIDENCY_PRIORITY)");
+        on
+    })
+}
+
+/// Classifies a **committed** texture's resource flags for WDDM priority.
+/// Plain read-only streamed textures return `None` (stay default `NORMAL`).
+pub(crate) fn for_texture_flags(flags: D3D12_RESOURCE_FLAGS) -> Option<Priority> {
+    if (flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)).0 != 0 {
+        Some(Priority::Critical)
+    } else if (flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS).0 != 0 {
+        Some(Priority::Elevated)
+    } else {
+        None
+    }
+}
+
+fn apply_pageable(device: &ID3D12Device, pageable: ID3D12Pageable, priority: Priority) {
+    if !priority_enabled() {
+        return;
+    }
+    let Ok(dev1) = device.cast::<ID3D12Device1>() else {
+        return;
+    };
+    let objects = [Some(pageable)];
+    let priorities = [priority.raw()];
+    // SAFETY: live device1 and pageable owned by the caller for this call.
+    match unsafe { dev1.SetResidencyPriority(1, objects.as_ptr(), priorities.as_ptr()) } {
+        Ok(()) => {
+            PRIO_COUNTS[0].fetch_add(1, Ordering::Relaxed);
+        }
+        Err(err) => {
+            PRIO_COUNTS[1].fetch_add(1, Ordering::Relaxed);
+            static SAID: AtomicBool = AtomicBool::new(false);
+            if !SAID.swap(true, Ordering::Relaxed) {
+                tracing::debug!(%err, ?priority, "residency: SetResidencyPriority refused (said once)");
+            }
+        }
+    }
+}
+
+/// Sets WDDM residency priority on an `ID3D12Heap`.
+pub(crate) fn set_heap(device: &ID3D12Device, heap: &ID3D12Heap, priority: Priority) {
+    if !priority_enabled() {
+        return;
+    }
+    if let Ok(pageable) = heap.cast::<ID3D12Pageable>() {
+        apply_pageable(device, pageable, priority);
+    }
+}
+
+/// Sets WDDM residency priority on a **committed** `ID3D12Resource`.
+/// Do NOT call on placed or reserved resources!
+pub(crate) fn set_resource(device: &ID3D12Device, resource: &ID3D12Resource, priority: Priority) {
+    if !priority_enabled() {
+        return;
+    }
+    if let Ok(pageable) = resource.cast::<ID3D12Pageable>() {
+        apply_pageable(device, pageable, priority);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -311,5 +433,35 @@ mod tests {
         assert_eq!(timing[T_GATE_US].load(Ordering::Relaxed), 5200);
         assert_eq!(timing[T_CPU_WAIT_US].load(Ordering::Relaxed), 5300);
         assert_eq!(charges, [(crate::host::HITCH_RESIDENCY, 5000), (crate::host::HITCH_RESIDENCY, 300)]);
+    }
+
+    #[test]
+    fn env_flag_defaults_on_and_respects_disable_values() {
+        assert!(priority_flag_on(None));
+        assert!(priority_flag_on(Some("1")));
+        assert!(priority_flag_on(Some("on")));
+        for off in ["0", "off", "false", "no", " OFF "] {
+            assert!(!priority_flag_on(Some(off)), "expected off for {off:?}");
+        }
+    }
+
+    #[test]
+    fn the_copy_of_the_titles_graphics_heap_is_not_below_high() {
+        // Anything under HIGH is NORMAL to Windows VidMm, and gives way to every new heap at HIGH.
+        assert!(TITLE_HEAP_COPY.raw().0 as u32 >= D3D12_RESIDENCY_PRIORITY_HIGH.0 as u32);
+        assert!((Priority::Low.raw().0 as u32) < (Priority::Elevated.raw().0 as u32));
+        assert!((Priority::Elevated.raw().0 as u32) < (Priority::Critical.raw().0 as u32));
+    }
+
+    #[test]
+    fn texture_flags_classify_targets_uavs_and_read_only_textures() {
+        assert_eq!(for_texture_flags(D3D12_RESOURCE_FLAG_NONE), None);
+        assert_eq!(for_texture_flags(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET), Some(Priority::Critical));
+        assert_eq!(for_texture_flags(D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL), Some(Priority::Critical));
+        assert_eq!(
+            for_texture_flags(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
+            Some(Priority::Critical)
+        );
+        assert_eq!(for_texture_flags(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS), Some(Priority::Elevated));
     }
 }

@@ -17,8 +17,9 @@ use windows::core::Interface;
 use crate::dlss::{CreateFeature, EvaluateFeature, ReleaseFeature, export, lock, succeeded, wide};
 
 /// The most frames generated to one of the title's.
-/// shortcut: the library does up to five; as [`crate::mvfg::MOST`], raise it when the pacer holds a queue.
-pub(crate) const MOST: u32 = 1;
+/// Up to three generated frames per title frame (4x), held by the caller to
+/// [`crate::dlssfg`]'s most. The library supports up to five.
+pub(crate) const MOST: u32 = 3;
 
 /// `NVSDK_NGX_Feature_FrameGeneration`.
 const FEATURE: i32 = 11;
@@ -38,10 +39,13 @@ enum Value {
 
 /// `NVSDK_NGX_Parameter`: its table first, as a C++ object.
 #[repr(C)]
-struct Values {
+pub(crate) struct Values {
     table: *const [usize; 17],
     held: Mutex<HashMap<Vec<u8>, Value>>,
 }
+
+// SAFETY: `table` points to a `'static` vtable and `held` is behind a `Mutex`.
+unsafe impl Send for Values {}
 
 impl Values {
     fn new() -> Box<Values> {
@@ -240,7 +244,8 @@ pub(crate) struct Camera {
 pub(crate) struct Context {
     library: &'static Library,
     handle: *mut c_void,
-    values: Box<Values>,
+    /// Kept alive for the init/create parameter map pointer lifetime.
+    _values: Box<Values>,
 }
 
 // SAFETY: the handle is used under [`lock`], and the values are behind a lock.
@@ -295,21 +300,52 @@ impl Context {
         if !succeeded(result) || handle.is_null() {
             return Err(format!("its feature is refused ({result:#x})"));
         }
-        Ok(Context { library, handle, values })
+        Ok(Context { library, handle, _values: values })
     }
 
-    /// Records the frame between the one before and `f.picture` on `list`, into the first of `f.outputs`; with no
+    /// Records `f.outputs.len()` frames between the one before and `f.picture` on `list` (up to [`MOST`]); with no
     /// frame before, or on a reset, `f.picture` itself. The library runs its network when the queue is given `list`
     /// and writes the output behind it: read it, or change its state, in a later list.
-    pub(crate) fn generate(&self, list: &ID3D12GraphicsCommandList, f: &crate::mvfg::Frame, camera: &Camera) -> Result<(), String> {
-        let v = &self.values;
+    /// Returns the per-evaluation parameter maps so the caller can keep them alive until the GPU fence completes.
+    pub(crate) fn generate(
+        &self,
+        list: &ID3D12GraphicsCommandList,
+        f: &crate::mvfg::Frame,
+        camera: &Camera,
+    ) -> Result<Vec<Box<Values>>, String> {
+        let count = f.outputs.len().min(MOST as usize);
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let mut maps = Vec::with_capacity(count);
+        for (index, output) in f.outputs[..count].iter().enumerate() {
+            maps.push(self.generate_one(list, f, camera, count as u32, index as u32 + 1, output)?);
+        }
+        Ok(maps)
+    }
+
+    fn generate_one(
+        &self,
+        list: &ID3D12GraphicsCommandList,
+        f: &crate::mvfg::Frame,
+        camera: &Camera,
+        count: u32,
+        index: u32,
+        output: &ID3D12Resource,
+    ) -> Result<Box<Values>, String> {
+        // Each NGX evaluation gets its own parameter map: with 3x/4x the loop
+        // issues multiple evaluations on one command list, and NGX may read a
+        // map later when the list executes. Keeping the map alive until fence
+        // retirement avoids both overwriting and use-after-free.
+        let own = Values::new();
+        let v = &*own;
         for (name, resource) in [
             (c"DLSSG.Backbuffer", Some(f.picture)),
             (c"DLSSG.Depth", Some(f.depth)),
             (c"DLSSG.MVecs", Some(f.vectors)),
             (c"DLSSG.HUDLess", None),
             (c"DLSSG.UI", None),
-            (c"DLSSG.OutputInterpolated", f.outputs.first()),
+            (c"DLSSG.OutputInterpolated", Some(output)),
             (c"DLSSG.OutputReal", None),
         ] {
             v.resource(name, resource);
@@ -324,8 +360,8 @@ impl Context {
         }
         let hdr = crate::fsrfg::hdr(f.format);
         for (name, value) in [
-            (c"DLSSG.MultiFrameCount", 1),
-            (c"DLSSG.MultiFrameIndex", 1),
+            (c"DLSSG.MultiFrameCount", count),
+            (c"DLSSG.MultiFrameIndex", index),
             (c"DLSSG.DepthInverted", u32::from(f.depth_inverted)),
             (c"DLSSG.CameraMotionIncluded", 1),
             (c"DLSSG.ColorBuffersHDR", u32::from(hdr)),
@@ -377,7 +413,7 @@ impl Context {
         // SAFETY: an open list, the live handle and map; the frame's resources are in the states NGX asks for (read
         // outside the pixel stage, and unordered access for the output) and kept until the list has run.
         let result = unsafe { (self.library.evaluate)(list.as_raw(), self.handle, v.as_params(), std::ptr::null()) };
-        if succeeded(result) { Ok(()) } else { Err(format!("the generation is refused ({result:#x})")) }
+        if succeeded(result) { Ok(own) } else { Err(format!("the generation is refused ({result:#x})")) }
     }
 }
 
@@ -423,7 +459,7 @@ mod tests {
                     *context = Some(Context::make(device, list, frame.size, frame.format, frame.render)?);
                 }
                 camera.depth = frame.render;
-                context.as_ref().unwrap().generate(list, frame, &camera)
+                context.as_ref().unwrap().generate(list, frame, &camera).map(|_| ())
             });
         }
     }

@@ -177,8 +177,10 @@ fn selected_heap_size_with(
             geometry_heap_size(chunk, tight)
         }
         Kind::Card => card.unwrap_or_else(automatic),
-        // Preserve system memory heap sizing and the upload refill window.
-        Kind::Upload | Kind::ReadBack | Kind::Shared => automatic().max(64 << 20),
+        // Preserve upload refill sizing; ReadBack/Shared stay mostly empty and
+        // live in non-pageable PC RAM, so start them at 32 MiB (vodka-continued dea345e0).
+        Kind::Upload => automatic().max(64 << 20),
+        Kind::ReadBack | Kind::Shared => SMALL_CARD_HEAP,
     }
 }
 
@@ -439,6 +441,7 @@ pub(crate) fn second() {
     let headroom = crate::pipeline::avail_memory_headroom();
     let ram = ram_pressure(low_ram(), headroom);
     LOW_RAM.store(ram, Ordering::Relaxed);
+    crate::emptypages::second(headroom);
     if ram {
         crate::pager::reclaim_kept();
     }
@@ -664,6 +667,13 @@ fn grow(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     };
     crate::made::at("heap of placed buffers", size);
     crate::hostmem::heap_of_pieces(kind.place(), size);
+    match kind {
+        Kind::Card => crate::residency::set_heap(device, &heap, crate::residency::Priority::Critical),
+        Kind::Upload | Kind::ReadBack | Kind::Shared => {
+            crate::residency::set_heap(device, &heap, crate::residency::Priority::Low);
+        }
+        Kind::CardTilesFixed | Kind::CardGeometryTiles => {}
+    }
     crate::host::name(&heap, || heap_name(kind, size));
     let mut free = BTreeMap::new();
     if free_bytes > 0 {
@@ -1106,8 +1116,10 @@ mod tests {
                 assert_eq!(size, mb << 20);
                 assert!(size >= MOST && size.is_multiple_of(STEP));
                 assert_eq!(selected_heap_size(Kind::CardTilesFixed, || unreachable!(), card), FIXED_TILE_HEAP);
-                for kind in [Kind::Upload, Kind::ReadBack, Kind::Shared] {
-                    assert_eq!(selected_heap_size(kind, || automatic, card), system);
+                assert_eq!(selected_heap_size(Kind::Upload, || automatic, card), system);
+                for kind in [Kind::ReadBack, Kind::Shared] {
+                    let size = selected_heap_size(kind, || panic!("no adapter query needed"), card);
+                    assert!(size == SMALL_CARD_HEAP && size >= MOST);
                 }
             }
         }

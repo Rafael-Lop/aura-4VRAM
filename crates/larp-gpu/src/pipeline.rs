@@ -1615,6 +1615,10 @@ pub fn left_out_on_amd(hash: &str) -> bool {
     make::left_out_on_amd(hash)
 }
 
+pub(crate) fn bulk_building() -> bool {
+    make::bulk_building()
+}
+
 /// Shader translation and pipeline creation can share a deferred list
 /// worker's stack (#481). Reserve 8 MiB by default, or 64 MiB on Wine
 /// for vkd3d's DXIL-to-SPIR-V compiler (PR #204). An explicit zero in

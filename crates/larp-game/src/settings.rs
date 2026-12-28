@@ -727,7 +727,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "frame_generator",
         page: Page::Picture,
         label: "Frame generator",
-        about: "What generates the pictures between the title's frames. DLSS: RTX 40/50 or the unlocker. FSR, MVFG and ANR (the launcher downloads it): 2x on any card, at once. XeSS: 2x, from the next start.",
+        about: "What generates the pictures between the title's frames. DLSS: RTX 40/50 or the unlocker. FSR and MVFG: 2x on any card, at once. ANR (the launcher downloads it): 2x to 4x on any card, at once. XeSS: 2x, from the next start.",
         target: Target::FrameGenerator,
         choices: &[c("dlss", 1.0), c("fsr", 2.0), c("xess", 3.0), c("mvfg", 4.0), c("anr", 5.0)],
         when: When::Now,

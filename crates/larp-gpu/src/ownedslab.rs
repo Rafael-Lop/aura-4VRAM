@@ -525,10 +525,21 @@ pub(crate) fn reserved() -> u64 {
     COUNTS.reserved.load(Relaxed)
 }
 
+fn budget_gate_for(env: Option<&str>, small_vram: bool) -> bool {
+    match env.map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        // Default on for 4 GB GPUs (Small4Gb) so GPU copy slabs never push
+        // card_mb past the tight DXGI budget in long sessions.
+        _ => small_vram,
+    }
+}
+
 fn budget_gate_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("LARP_COPY_SLAB_BUDGET").is_ok_and(|v| v.trim() == "1");
+        let env = std::env::var("LARP_COPY_SLAB_BUDGET").ok();
+        let on = budget_gate_for(env.as_deref(), crate::cardmem::small_vram());
         tracing::info!(on, "perf: gate copy slab growth on card budget (LARP_COPY_SLAB_BUDGET)");
         on
     })
@@ -592,7 +603,10 @@ pub(crate) fn log_mode() {
     enabled();
     reuse_enabled();
     bins_enabled();
-    budget_gate_enabled();
+    // Do NOT call `budget_gate_enabled()` here: `log_mode()` runs inside
+    // `HOST.get_or_init(...)` before the D3D12 host exists, and
+    // `budget_gate_enabled()` queries `cardmem::small_vram()` -> `host::host()`,
+    // which would deadlock `HOST`. It logs lazily on the first slab placement.
 }
 
 fn local_place(size: u64, kind: Kind) -> Option<(ID3D12Heap, u64, Placed)> {
@@ -1288,5 +1302,15 @@ mod tests {
             placed > 0 && committed > 0,
             "placed {placed} committed {committed}"
         );
+    }
+
+    #[test]
+    fn budget_gate_defaults_on_for_4gb_and_respects_override() {
+        assert!(budget_gate_for(None, true));
+        assert!(!budget_gate_for(None, false));
+        assert!(budget_gate_for(Some("1"), false));
+        assert!(!budget_gate_for(Some("0"), true));
+        assert!(budget_gate_for(Some(" 1 "), false));
+        assert!(!budget_gate_for(Some(" 0 "), true));
     }
 }
