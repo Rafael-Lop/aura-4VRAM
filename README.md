@@ -108,6 +108,13 @@ grass_lod = 0.25
 No `options.ini`: `stream_budget = 1000` (ou `700` se o PC tiver pouca RAM livre)
 </details>
 
+### Clima dinâmico e chuva (Opcional)
+Na build `1.0.2.1` o clima costuma ficar travado em sol no Capítulo 1 e muitos presets de chuva são secos:
+- **Recomendado (mod de 1 DLL, sem ViceHook/menu):** baixe a release mais recente de **[VarIable-Weather-Everywhere](https://github.com/Adstar123/VarIable-Weather-Everywhere/releases)** (`v0.2.4+`) e copie `VarIableWeather.dll` + `VarIableWeather.ini` para a pasta `AURA\mods\` (crie a pasta se não existir).
+  - Para ativar/desativar sem apagar os arquivos, mude `enabled = 1` ou `enabled = 0` no `VarIableWeather.ini` (mantenha `LARP_WEATHER_FIX` desligado, padrão no AURA).
+  - Para deixar as gotas mais visíveis: ligue `F10 > Picture > Rain fix = on` (compatível com o mod) e use `particle_quality = medium` no `settings.ini`.
+- **Sem mod externo:** basta ligar `F10 > Picture > Rain fix = on` para corrigir os presets secos mantendo o ciclo nativo do jogo.
+
 ---
 
 ## English
@@ -136,6 +143,11 @@ No `options.ini`: `stream_budget = 1000` (ou `700` se o PC tiver pouca RAM livre
 4. Extract and drop the **`engine`** folder into your **`AURA`** directory (replacing `engine\aura.exe` and adding the 4 `.dxil` files under `engine\shader-replace\`).
 
 For deep technical details and build instructions, see [README-4GB-VRAM.md](README-4GB-VRAM.md).
+
+### Dynamic weather & rain (Optional)
+Build `1.0.2.1` stays mostly sunny in Chapter 1 and ships dry precipitation presets on several rain types:
+- **Recommended (single-DLL mod, no ViceHook needed):** download the latest release of **[VarIable-Weather-Everywhere](https://github.com/Adstar123/VarIable-Weather-Everywhere/releases)** (`v0.2.4+`) and drop `VarIableWeather.dll` + `VarIableWeather.ini` into `AURA\mods\` (toggle via `enabled = 1` / `0` in `VarIableWeather.ini`; keep `LARP_WEATHER_FIX` off, which is AURA's default). You can also enable `F10 > Picture > Rain fix = on` alongside it and raise `particle_quality = medium` for more visible rain streaks.
+- **Built-in only (no external mod):** toggle `F10 > Picture > Rain fix = on` to fix dry presets while keeping the vanilla cycle.
 
 ---
 
