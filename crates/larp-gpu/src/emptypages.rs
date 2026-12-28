@@ -35,6 +35,11 @@ const BACK_MOST: u8 = 2;
 static WANTED: AtomicBool = AtomicBool::new(false);
 static TRIMMED_BYTES: AtomicU64 = AtomicU64::new(0);
 
+/// Cumulative MiB of zero-only title pages trimmed out of the working set.
+pub(crate) fn trimmed_mb() -> u64 {
+    TRIMMED_BYTES.load(Relaxed) >> 20
+}
+
 fn wanted(previous: bool, headroom: Option<(u64, u64)>) -> bool {
     headroom.map_or(previous, |(_, physical)| physical < if previous { ENOUGH } else { WANT })
 }

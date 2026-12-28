@@ -736,6 +736,14 @@ fn make(shared: bool, capacity: u64) -> Option<ID3D12Heap> {
         return None;
     };
     crate::hostmem::heap(crate::hostmem::Pool::Copies, &heap);
+    // Pin GPU-written UAV copy slabs (hair strands, cloth sim, skinning, dynamic
+    // meshes) to HIGH so WDDM evicts cold streamed textures before ever paging
+    // UAV copy buffers over PCIe on 4-6 GB GPUs; keep L0 shared slabs at LOW.
+    crate::residency::set_heap(
+        &host.device,
+        &heap,
+        if shared { crate::residency::Priority::Low } else { crate::residency::Priority::Critical },
+    );
     crate::host::name(&heap, || if shared { "shared buffer copies".to_owned() } else { "GPU buffer copies".to_owned() });
     tracing::debug!(
         shared,

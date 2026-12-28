@@ -327,8 +327,13 @@ impl Priority {
     }
 }
 
-/// `[applied_ok, applied_err]` for diagnostics.
-static PRIO_COUNTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// `[high_ok, elevated_ok, low_ok, err]` for diagnostics.
+static PRIO_COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// `[high_ok, elevated_ok, low_ok, err]` counts of `SetResidencyPriority` calls.
+pub(crate) fn priority_counts() -> [u64; 4] {
+    PRIO_COUNTS.each_ref().map(|c| c.load(Ordering::Relaxed))
+}
 
 fn priority_flag_on(val: Option<&str>) -> bool {
     !val.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
@@ -371,10 +376,15 @@ fn apply_pageable(device: &ID3D12Device, pageable: ID3D12Pageable, priority: Pri
     // SAFETY: live device1 and pageable owned by the caller for this call.
     match unsafe { dev1.SetResidencyPriority(1, objects.as_ptr(), priorities.as_ptr()) } {
         Ok(()) => {
-            PRIO_COUNTS[0].fetch_add(1, Ordering::Relaxed);
+            let slot = match priority {
+                Priority::Critical => 0,
+                Priority::Elevated => 1,
+                Priority::Low => 2,
+            };
+            PRIO_COUNTS[slot].fetch_add(1, Ordering::Relaxed);
         }
         Err(err) => {
-            PRIO_COUNTS[1].fetch_add(1, Ordering::Relaxed);
+            PRIO_COUNTS[3].fetch_add(1, Ordering::Relaxed);
             static SAID: AtomicBool = AtomicBool::new(false);
             if !SAID.swap(true, Ordering::Relaxed) {
                 tracing::debug!(%err, ?priority, "residency: SetResidencyPriority refused (said once)");

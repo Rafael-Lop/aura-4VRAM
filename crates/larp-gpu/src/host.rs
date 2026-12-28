@@ -20114,7 +20114,7 @@ impl Host {
                 ).map(|()| {
                     if let Some(buffer) = &buffer {
                         crate::hostmem::committed(Pool::Copies, &heap, buffer);
-                        crate::residency::set_resource(&self.device, buffer, crate::residency::Priority::Elevated);
+                        crate::residency::set_resource(&self.device, buffer, crate::residency::Priority::Critical);
                         note_buffer("unordered access", buffer, size);
                     }
                 })

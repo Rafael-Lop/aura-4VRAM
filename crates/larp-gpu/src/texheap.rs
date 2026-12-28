@@ -332,15 +332,17 @@ fn compaction_wanted_with(
         return false;
     }
     // On 4 GB GPUs (16 MiB blocks across 5 pools), normal multi-pool slack is
-    // 70-150 MiB. Compacting against normal slack or while WDDM is already
-    // paging over budget pulls evicted heaps across PCIe and causes 15-55 ms
-    // `layer: mip handles' copies` stalls without shrinking `heaps_mb`.
+    // 70-150 MiB. Compacting against mild slack while over budget wastes PCIe
+    // bandwidth, EXCEPT when >= 224 MiB (>= 25%) of dead holes are trapped in
+    // texheap: allow gentle recovery (2 MiB / 4 tex / 60-frame cooldown) so
+    // 300-450 MiB of empty holes cannot trap card_mb over budget indefinitely.
     if block <= BLOCK_SMALL_VRAM {
         const SMALL_MIN_FREE: u64 = 160 << 20;
+        const SMALL_EMERGENCY_FREE: u64 = 224 << 20;
         if free < SMALL_MIN_FREE || free * 4 < heaps {
             return false;
         }
-        return !over_budget();
+        return !over_budget() || free >= SMALL_EMERGENCY_FREE;
     }
     if free < 2 * block {
         return false;
@@ -483,8 +485,13 @@ mod tests {
         assert!(!compaction_wanted_with(750 << 20, 630 << 20, B, true, || false));
         // 700 MiB heaps with 200 MiB free (>= 160 MiB and >= 25%) under budget: compact.
         assert!(compaction_wanted_with(700 << 20, 500 << 20, B, true, || false));
-        // Same fragmentation while already over DXGI budget: pause to avoid WDDM PCIe paging stalls.
+        // Mild slack (200 MiB < 224 MiB) while over DXGI budget: pause to avoid PCIe thrashing.
         assert!(!compaction_wanted_with(700 << 20, 500 << 20, B, true, || true));
+        // Severe stranded holes (>= 224 MiB and >= 25%, e.g. 315 MiB of 1068 MiB) even over budget:
+        // allow gentle recovery so dead holes do not lock card_mb over budget forever.
+        assert!(compaction_wanted_with(1068 << 20, 751 << 20, B, true, || true));
+        // Still skip if >= 224 MiB free is under 25% of huge heaps.
+        assert!(!compaction_wanted_with(1200 << 20, 960 << 20, B, true, || true));
     }
 
     unsafe extern "C" {
